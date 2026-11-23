@@ -31,7 +31,7 @@ def enviar_recordatorios_vencimiento(db):
         cuotas = (
             db.query(PrestamoCuota)
             .filter(
-                PrestamoCuota.estado == "pendiente",
+                PrestamoCuota.estado.in_(("pendiente", "prorrogada")),
                 PrestamoCuota.fecha_vencimiento == fecha_target,
             )
             .all()
@@ -67,7 +67,7 @@ def enviar_recordatorios_vencimiento(db):
         vencidas_recientes = (
             db.query(PrestamoCuota)
             .filter(
-                PrestamoCuota.estado.in_(("vencido", "parcial")),
+                PrestamoCuota.estado.in_(("vencido", "parcial", "prorrogada")),
                 PrestamoCuota.fecha_vencimiento < hoy,
                 PrestamoCuota.fecha_vencimiento >= hoy - timedelta(days=gracia),
             )

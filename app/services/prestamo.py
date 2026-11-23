@@ -21,6 +21,17 @@ from app.utils.pagination import paginate
 logger = logging.getLogger(__name__)
 
 
+def _politica_desembolso(db: Session, usuario_id: int | None) -> str | None:
+    """JSON de la política de pago de intereses a congelar en el préstamo nuevo."""
+    try:
+        from app.services.politica_pago import politica_para_desembolso
+
+        return politica_para_desembolso(db, usuario_id)
+    except Exception:  # noqa: BLE001 - el desembolso no debe fallar por esto
+        logger.exception("No se pudo resolver la política de pago para el desembolso")
+        return None
+
+
 def generar_referencia_unica_cuota(prestamo_id: int, numero_cuota: int) -> str:
     """
     Genera un código de referencia de pago único e impredecible para cada cuota.
@@ -196,7 +207,7 @@ def crear_prestamo(db: Session, prestamo: PrestamoCreate, usuario_id: int, ip_ad
         .filter(
             Prestamo.usuario_id == dueño,
             Prestamo.cliente_id == prestamo.cliente_id,
-            PrestamoCuota.estado.in_(["vencido", "parcial"]),
+            PrestamoCuota.estado.in_(["vencido", "parcial", "prorrogada"]),
             PrestamoCuota.fecha_vencimiento < date.today()
         )
         .all()
@@ -233,7 +244,10 @@ def crear_prestamo(db: Session, prestamo: PrestamoCreate, usuario_id: int, ip_ad
         porcentaje_interes=prestamo.porcentaje_interes,
         numero_cuotas=prestamo.numero_cuotas,
         estado="activo",
-        usuario_id=dueño
+        usuario_id=dueño,
+        # Política de pago de intereses congelada al desembolso: cambios
+        # futuros de la configuración no afectan este préstamo.
+        politica_pago=_politica_desembolso(db, dueño),
     )
     
     db_prestamo.interes_total = calcular_interes_total(
@@ -491,7 +505,8 @@ def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None,
             saldo_pendiente=monto_total,
             estado="activo",
             observaciones=renovacion.observaciones,
-            usuario_id=dueño
+            usuario_id=dueño,
+            politica_pago=_politica_desembolso(db, dueño),
         )
         db.add(nuevo_prestamo)
         db.flush()
@@ -694,7 +709,7 @@ def ajustar_capital_prestamo(db: Session, prestamo_id: int, nuevo_capital: float
     
     cuotas = db.query(PrestamoCuota).filter(
         PrestamoCuota.prestamo_id == prestamo_id,
-        PrestamoCuota.estado.in_(["pendiente", "vencido"])
+        PrestamoCuota.estado.in_(["pendiente", "vencido", "prorrogada"])
     ).all()
     
     for cuota in cuotas:
@@ -764,7 +779,7 @@ def reestructurar_prestamo(db: Session, prestamo_id: int, datos, usuario_id: int
 
     cuotas_vencidas = db.query(PrestamoCuota).filter(
         PrestamoCuota.prestamo_id == prestamo_id,
-        PrestamoCuota.estado.in_(["vencido", "parcial"]),
+        PrestamoCuota.estado.in_(["vencido", "parcial", "prorrogada"]),
         PrestamoCuota.fecha_vencimiento < hoy,
     ).count()
     moras_generadas = db.query(Mora).filter(
@@ -793,7 +808,7 @@ def reestructurar_prestamo(db: Session, prestamo_id: int, datos, usuario_id: int
         db.query(PrestamoCuota)
         .filter(
             PrestamoCuota.prestamo_id == prestamo_id,
-            PrestamoCuota.estado.in_(["pendiente", "vencido"]),
+            PrestamoCuota.estado.in_(["pendiente", "vencido", "prorrogada"]),
         )
         .all()
     )

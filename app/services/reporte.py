@@ -114,20 +114,21 @@ def get_reporte_cobranza(db: Session, desde: Optional[date] = None, hasta: Optio
     fecha_fin_por_vencer = today + timedelta(days=7)
     
     cuotas_por_vencer = _cuotas_propias(db.query(PrestamoCuota).join(Prestamo).join(Cliente)).filter(
-        PrestamoCuota.estado.in_(["pendiente", "parcial"]),
+        PrestamoCuota.estado.in_(["pendiente", "parcial", "prorrogada"]),
         PrestamoCuota.fecha_vencimiento >= fecha_inicio_por_vencer,
         PrestamoCuota.fecha_vencimiento <= fecha_fin_por_vencer
     ).all()
     
     # Cuotas vencidas (sin pagar, vencidas hace más de 0 días)
     cuotas_vencidas = _cuotas_propias(db.query(PrestamoCuota).join(Prestamo).join(Cliente)).filter(
-        PrestamoCuota.estado.in_(["vencido", "parcial"]),
+        PrestamoCuota.estado.in_(["vencido", "parcial", "prorrogada"]),
         PrestamoCuota.fecha_vencimiento < today
     ).all()
     
     # Cuotas pagadas
+    from app.services.estados_cuota import ESTADOS_PAGADOS
     query_pagadas = _cuotas_propias(db.query(PrestamoCuota).join(Prestamo).join(Cliente)).filter(
-        PrestamoCuota.estado == "pagado"
+        PrestamoCuota.estado.in_(ESTADOS_PAGADOS)
     )
     if desde:
         query_pagadas = query_pagadas.filter(PrestamoCuota.fecha_vencimiento >= desde)

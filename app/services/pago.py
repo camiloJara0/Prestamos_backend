@@ -1,11 +1,16 @@
+import json
 import uuid
 from datetime import date, datetime, timezone, timedelta
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
 
-from app.models.models import Pago, PrestamoCuota, Prestamo, MovimientoCapital, TipoPago, Capital, Cliente
+from app.models.models import (
+    Pago, PrestamoCuota, Prestamo, MovimientoCapital, TipoPago, Capital, Cliente,
+    HistorialPoliticaPago,
+)
 from app.schemas.pago import PagoCreate, PagoDevolucionCreate, PagoOut
 from app.core.context import aplicar_filtro_usuario, usuario_actual_id
+from app.services.estados_cuota import ESTADOS_PAGADOS, es_saldada
 from app.utils.pagination import paginate
 
 
@@ -19,7 +24,7 @@ def _validar_pago(db: Session, pago: PagoCreate):
     cuota = db.query(PrestamoCuota).filter(PrestamoCuota.id == pago.cuota_id).first()
     if not cuota:
         raise HTTPException(status_code=404, detail="Cuota no encontrada")
-    if cuota.estado == "pagado":
+    if es_saldada(cuota.estado):
         raise HTTPException(status_code=400, detail="La cuota ya ha sido completamente pagada")
 
     prestamo = aplicar_filtro_usuario(db.query(Prestamo), Prestamo).filter(Prestamo.id == pago.prestamo_id).first()
@@ -71,15 +76,25 @@ def resumen_deuda_cuota(db: Session, cuota: PrestamoCuota) -> dict:
     usuario y el total a pagar.
     """
     from app.services.mora import mora_vigente_cuota, parametros_mora
+    from app.services.politica_pago import resolver_politica_prestamo
 
     abonos = _abonos_cuota(db, cuota.id)
     vigente = mora_vigente_cuota(db, cuota)
-
-    capital_pendiente = max(0.0, round((cuota.capital or 0.0) - abonos["capital"], 2))
-    interes_pendiente = max(0.0, round((cuota.interes or 0.0) - abonos["interes"], 2))
     mora_acumulada = round(vigente["valor"], 2)
-    mora_pendiente = max(0.0, round(mora_acumulada - abonos["mora"], 2))
-    total_a_pagar = round(capital_pendiente + interes_pendiente + mora_pendiente, 2)
+
+    if es_saldada(cuota.estado):
+        # Cuota saldada (pagada o con capital trasladado por política de pago):
+        # no queda nada exigible en ESTA cuota aunque su capital histórico
+        # figure en la columna (el residuo vive en otra cuota).
+        capital_pendiente = 0.0
+        interes_pendiente = 0.0
+        mora_pendiente = 0.0
+        total_a_pagar = 0.0
+    else:
+        capital_pendiente = max(0.0, round((cuota.capital or 0.0) - abonos["capital"], 2))
+        interes_pendiente = max(0.0, round((cuota.interes or 0.0) - abonos["interes"], 2))
+        mora_pendiente = max(0.0, round(mora_acumulada - abonos["mora"], 2))
+        total_a_pagar = round(capital_pendiente + interes_pendiente + mora_pendiente, 2)
 
     return {
         "cuota_id": cuota.id,
@@ -102,6 +117,7 @@ def resumen_deuda_cuota(db: Session, cuota: PrestamoCuota) -> dict:
         "total_a_pagar": total_a_pagar,
         "abonado": abonos,
         "parametros_mora": parametros_mora(db),
+        "politica": resolver_politica_prestamo(db, cuota.prestamo) if cuota.prestamo is not None else None,
         "calculado_en": date.today().isoformat(),
     }
 
@@ -114,7 +130,7 @@ def resumen_deuda_prestamo(db: Session, prestamo) -> dict:
         db.query(PrestamoCuota)
         .filter(
             PrestamoCuota.prestamo_id == prestamo.id,
-            PrestamoCuota.estado != "pagado",
+            PrestamoCuota.estado.notin_(ESTADOS_PAGADOS),
         )
         .all()
     )
@@ -144,6 +160,21 @@ def resumen_deuda_prestamo(db: Session, prestamo) -> dict:
 
 def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: str | None = None):
     cuota, prestamo = _validar_pago(db, pago)
+
+    from app.services import politica_pago as pp
+
+    # Política efectiva del préstamo (snapshot al desembolso → configuración).
+    politica = pp.resolver_politica_prestamo(db, prestamo)
+
+    # Opt-in: el servidor recalcula el desglose según la prioridad configurada
+    # (los flujos con desglose propio —importación, pasarela, conciliación—
+    # no envían la bandera y conservan su reparto).
+    if getattr(pago, "aplicar_prioridad", False):
+        resumen_prev = resumen_deuda_cuota(db, cuota)
+        sugerido = pp.asignar_desglose(resumen_prev, pago.valor_pagado, politica)
+        pago.capital_pagado = sugerido["capital_pagado"]
+        pago.interes_pagado = sugerido["interes_pagado"]
+        pago.mora_pagada = sugerido["mora_pagada"]
 
     fecha_pago_val = pago.fecha_pago or datetime.now(timezone.utc)
     referencia_recibo = _generar_referencia_recibo()
@@ -183,7 +214,18 @@ def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: s
     else:
         cuota.estado = "parcial"
 
+    # Deuda previa a ESTE pago (db_pago aún no está en la sesión): detecta si
+    # el pago cubre únicamente el interés y aplica la política configurable.
+    resumen = resumen_deuda_cuota(db, cuota)
+    detalle_politica = None
+    if pp.es_pago_solo_interes(pago, resumen):
+        detalle_politica = pp.aplicar_politica(
+            db, prestamo, cuota, pago, politica, resumen.get("abonado") or {}
+        )
+
+    saldo_antes = prestamo.saldo_pendiente
     db.add(db_pago)
+    db.flush()  # obtiene db_pago.id sin salir de la transacción
 
     # Actualizar saldo del préstamo (capital + interés; protección para no bajar de 0)
     nuevo_saldo = round(prestamo.saldo_pendiente - (pago.capital_pagado + pago.interes_pagado), 2)
@@ -210,25 +252,54 @@ def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: s
     )
     db.add(movimiento)
 
+    # Auditoría de la política aplicada (fecha, usuario, regla, saldos,
+    # cuotas afectadas/generadas y snapshot para reversión).
+    if detalle_politica is not None:
+        db.add(HistorialPoliticaPago(
+            pago_id=db_pago.id,
+            prestamo_id=prestamo.id,
+            cuota_id=cuota.id,
+            usuario_id=usuario_id,
+            comportamiento=politica.get("comportamiento"),
+            politica=json.dumps(politica, ensure_ascii=False),
+            prioridad=politica.get("prioridad"),
+            saldo_antes=round(saldo_antes, 2),
+            saldo_despues=round(prestamo.saldo_pendiente, 2),
+            cuotas_afectadas=json.dumps(detalle_politica.get("cuotas_afectadas"), ensure_ascii=False),
+            cuotas_generadas=json.dumps(detalle_politica.get("cuotas_generadas"), ensure_ascii=False),
+            detalle=json.dumps(detalle_politica, ensure_ascii=False),
+            fecha=datetime.now(timezone.utc),
+        ))
+
     db.commit()
     db.refresh(db_pago)
 
     from app.services.auditoria import registrar_auditoria
+    valores_auditoria = {
+        "cuota_id": db_pago.cuota_id,
+        "referencia_recibo": db_pago.referencia_recibo,
+        "monto_pagado": db_pago.valor_pagado,
+        "capital_pagado": db_pago.capital_pagado,
+        "interes_pagado": db_pago.interes_pagado,
+        "mora_pagada": db_pago.mora_pagada,
+        "fecha_pago": str(db_pago.fecha_pago)
+    }
+    if detalle_politica is not None:
+        valores_auditoria["politica_pago"] = {
+            "comportamiento": politica.get("comportamiento"),
+            "prioridad": politica.get("prioridad"),
+            "saldo_antes": round(saldo_antes, 2),
+            "saldo_despues": round(prestamo.saldo_pendiente, 2),
+            "cuotas_afectadas": detalle_politica.get("cuotas_afectadas"),
+            "cuotas_generadas": detalle_politica.get("cuotas_generadas"),
+        }
     registrar_auditoria(
         db,
         usuario_id=usuario_id,
         tabla_afectada="pagos",
         tipo_operacion="CREATE",
         registro_id=db_pago.id,
-        valores_nuevos={
-            "cuota_id": db_pago.cuota_id,
-            "referencia_recibo": db_pago.referencia_recibo,
-            "monto_pagado": db_pago.valor_pagado,
-            "capital_pagado": db_pago.capital_pagado,
-            "interes_pagado": db_pago.interes_pagado,
-            "mora_pagada": db_pago.mora_pagada,
-            "fecha_pago": str(db_pago.fecha_pago)
-        },
+        valores_nuevos=valores_auditoria,
         descripcion=f"Pago registrado para cuota #{cuota.numero_cuota} con Recibo: {referencia_recibo}",
         ip_address=ip_address,
     )
@@ -251,6 +322,19 @@ def devolver_pago(db: Session, pago_id: int, datos_devolucion: PagoDevolucionCre
 
     if db_pago.estado_pago == "devuelto":
         raise HTTPException(status_code=400, detail="Este pago ya fue devuelto previamente")
+
+    # 0. Revertir la política de pago de intereses (si el pago transformó el
+    # cronograma: traslado, reamortización, cuota generada o prórroga).
+    historial_politica = (
+        db.query(HistorialPoliticaPago)
+        .filter(HistorialPoliticaPago.pago_id == db_pago.id)
+        .first()
+    )
+    if historial_politica is not None:
+        from app.services.politica_pago import revertir_politica
+
+        revertir_politica(db, historial_politica)
+        db.delete(historial_politica)
 
     # Manejo seguro de conversión de date a datetime para evitar AttributeError con tzinfo
     fecha_pago_raw = db_pago.fecha_pago

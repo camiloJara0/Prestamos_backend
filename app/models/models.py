@@ -101,6 +101,9 @@ class Prestamo(Base):
 
     estado = Column(Enum("activo", "pagado", "perdido", "renovado", name="estado_prestamo"), default="activo")
     observaciones = Column(Text)
+    # Política de pago parcial de intereses congelada al desembolso (JSON).
+    # Si es NULL (préstamos antiguos) se resuelve la configuración vigente.
+    politica_pago = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -123,7 +126,14 @@ class PrestamoCuota(Base):
     capital = Column(Float)
     interes = Column(Float)
     mora = Column(Float)
-    estado = Column(Enum("pendiente", "pagado", "vencido", "parcial", name="estado_cuota"), default="pendiente")
+    estado = Column(
+        Enum(
+            "pendiente", "pagado", "vencido", "parcial",
+            "prorrogada", "trasladada", "reestructurada", "refinanciada",
+            name="estado_cuota",
+        ),
+        default="pendiente",
+    )
     reestructuracion_id = Column(Integer, ForeignKey("prestamos_reestructuraciones.id"), nullable=True)
 
     referencia_pago = Column(
@@ -242,6 +252,36 @@ class MovimientoCapital(Base):
     fecha = Column(Date)
     prestamo_id = Column(Integer, ForeignKey("prestamos.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class HistorialPoliticaPago(Base):
+    """Auditoría de la política de pago de intereses aplicada a un pago.
+
+    Registra la fecha del pago, el usuario, la regla aplicada, los saldos
+    antes/después, las cuotas afectadas, las cuotas generadas
+    automáticamente y el snapshot necesario para revertir el cambio
+    estructural en caso de devolución (RF: auditoría de recálculos).
+    """
+    __tablename__ = "historial_politicas_pago"
+
+    id = Column(Integer, primary_key=True, index=True)
+    pago_id = Column(Integer, ForeignKey("pagos.id"))
+    prestamo_id = Column(Integer, ForeignKey("prestamos.id"))
+    cuota_id = Column(Integer, ForeignKey("prestamo_cuotas.id"))
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    comportamiento = Column(String(30))
+    politica = Column(Text)
+    prioridad = Column(String(30))
+    saldo_antes = Column(Float)
+    saldo_despues = Column(Float)
+    cuotas_afectadas = Column(Text)
+    cuotas_generadas = Column(Text)
+    detalle = Column(Text)
+    fecha = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    pago = relationship("Pago")
+    prestamo = relationship("Prestamo")
 
 
 class PrestamoRenovacion(Base):

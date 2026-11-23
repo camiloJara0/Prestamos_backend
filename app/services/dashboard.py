@@ -83,7 +83,7 @@ def obtener_resumen_dashboard(db: Session) -> dict:
     monto_vencido = (
         _cuotas(db)
         .filter(
-            PrestamoCuota.estado.in_(["vencido", "parcial"]),
+            PrestamoCuota.estado.in_(["vencido", "parcial", "prorrogada"]),
             PrestamoCuota.fecha_vencimiento < hoy,
         )
         .with_entities(func.coalesce(func.sum(PrestamoCuota.valor_cuota), 0.0))

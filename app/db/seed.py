@@ -1,6 +1,7 @@
 ﻿# Seed : crea datos de prueba predeterminados en la base de datos
 # Ejecutar con: python -m app.db.seed
 
+import json
 from datetime import date
 from app.db.database import SessionLocal, init_db
 from app.models.models import (
@@ -121,6 +122,17 @@ def seed():
                 "valor": "false",
                 "descripcion": "Exigir contrato firmado antes de convertir solicitud en préstamo (RF-066)",
                 "tipo_valor": "bool"
+            },
+            {
+                "clave": "politica_pago_interes",
+                "valor": json.dumps({
+                    "comportamiento": "mantener_parcial",
+                    "prioridad": "mora_interes_capital",
+                    "base_mora": "sobre_cuota",
+                    "nueva_cuota_interes": "solo_capital",
+                }, ensure_ascii=False),
+                "descripcion": "Política de pago parcial de intereses (JSON): comportamiento, prioridad, base_mora, nueva_cuota_interes",
+                "tipo_valor": "string"
             },
         ]
         for cfg in configs:

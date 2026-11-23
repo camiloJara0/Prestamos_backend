@@ -27,6 +27,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.context import aplicar_filtro_usuario, usuario_actual_id
+from app.services.estados_cuota import ESTADOS_PAGADOS, es_saldada
 from app.models.models import (
     Cliente,
     HistorialImportacion,
@@ -273,7 +274,8 @@ def _cuota_para_pago(db, prestamo: Prestamo) -> PrestamoCuota | None:
     """Primera cuota sin pagar del préstamo (por número ascendente)."""
     return (
         db.query(PrestamoCuota)
-        .filter(PrestamoCuota.prestamo_id == prestamo.id, PrestamoCuota.estado != "pagado")
+        .filter(PrestamoCuota.prestamo_id == prestamo.id,
+                PrestamoCuota.estado.notin_(ESTADOS_PAGADOS))
         .order_by(PrestamoCuota.numero_cuota.asc())
         .first()
     )
@@ -562,7 +564,7 @@ def _consolidar_planes(db: Session, prestamos_con_cuotas: set[int]) -> None:
         prestamo.monto_total = round(sum(c.valor_cuota or 0 for c in cuotas), 2)
         prestamo.interes_total = round(sum(c.interes or 0 for c in cuotas), 2)
         prestamo.saldo_pendiente = round(sum(
-            max(0.0, (c.valor_cuota or 0)) for c in cuotas if c.estado != "pagado"
+            max(0.0, (c.valor_cuota or 0)) for c in cuotas if not es_saldada(c.estado)
         ), 2)
     db.commit()
 

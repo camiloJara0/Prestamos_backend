@@ -162,6 +162,12 @@ def actualizar_configuracion(db: Session, clave: str, datos: ConfiguracionUpdate
 
     nuevo_valor = _validar_valor(global_fila.tipo_valor, datos.valor)
 
+    # Política de pago de intereses: JSON estricto con valores permitidos.
+    if clave == "politica_pago_interes":
+        from app.services.politica_pago import validar_politica_json
+
+        nuevo_valor = validar_politica_json(nuevo_valor)
+
     uid = _uid_override()
     if uid is None:
         global_fila.valor = nuevo_valor

@@ -75,7 +75,9 @@ def crear_intencion_pago(db: Session, cuota_id: int, usuario_id: int | None = No
     )
     if not cuota:
         raise HTTPException(status_code=404, detail="Cuota no encontrada")
-    if cuota.estado == "pagado":
+    from app.services.estados_cuota import es_saldada
+
+    if es_saldada(cuota.estado):
         raise HTTPException(status_code=400, detail="La cuota ya está pagada")
 
     total, _, _, _ = _monto_pendiente_cuota(db, cuota)

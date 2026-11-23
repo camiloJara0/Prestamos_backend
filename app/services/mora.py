@@ -4,6 +4,7 @@ from fastapi import HTTPException
 from app.models.models import Mora, Prestamo, PrestamoCuota, Pago
 from app.schemas.mora import MoraCreate, MoraUpdate, MoraOut
 from app.core.context import aplicar_filtro_usuario
+from app.services.estados_cuota import ESTADOS_PENDIENTES, es_saldada
 from datetime import date, timedelta
 
 
@@ -30,20 +31,47 @@ def obtener_parametro_texto(db: Session, clave: str, default_value: str = "") ->
     return str(valor).strip()
 
 
-def valor_mora_diaria(db: Session, cuota: PrestamoCuota, tasa_forzada: float | None = None) -> float:
+def resolver_base_mora(db: Session, cuota: PrestamoCuota) -> str:
+    """Base sobre la que se genera la mora de la cuota (política del préstamo).
+
+    - sobre_cuota  (default): sobre el valor de la cuota (comportamiento histórico)
+    - sobre_capital: sobre el capital pendiente de la cuota
+    - sin_mora: no se genera mora
+
+    Se lee del snapshot `Prestamo.politica_pago` (desembolso) o, si el préstamo
+    es anterior a la función, de la configuración vigente del usuario.
+    """
+    prestamo = cuota.prestamo
+    if prestamo is None:
+        return "sobre_cuota"
+    if prestamo.politica_pago:
+        import json
+
+        try:
+            datos = json.loads(prestamo.politica_pago)
+            base = (datos or {}).get("base_mora", "sobre_cuota")
+            return base if base in ("sobre_cuota", "sobre_capital", "sin_mora") else "sobre_cuota"
+        except (TypeError, ValueError):
+            return "sobre_cuota"
+    from app.services.politica_pago import resolver_politica_config
+
+    return resolver_politica_config(db).get("base_mora", "sobre_cuota")
+
+
+def valor_mora_diaria(db: Session, cuota: PrestamoCuota, tasa_forzada: float | None = None, base: float | None = None) -> float:
     """Mora diaria según el modo configurado (RF: porcentaje o valor fijo).
 
-    - mora_tipo = "porcentaje" (default): cuota.valor_cuota * (tasa_mora_diaria / 100)
+    - mora_tipo = "porcentaje" (default): base * (tasa_mora_diaria / 100)
     - mora_tipo = "fijo": mora_valor_fijo por día de atraso (ej. 3000)
     """
     if tasa_forzada is not None:
-        return cuota.valor_cuota * (tasa_forzada / 100)
+        return (base if base is not None else cuota.valor_cuota) * (tasa_forzada / 100)
 
     modo = obtener_parametro_texto(db, "mora_tipo", "porcentaje").lower()
     if modo == "fijo":
         return obtener_parametro_config(db, "mora_valor_fijo", "0.0")
     tasa_diaria = obtener_parametro_config(db, "tasa_mora_diaria", "0.5") / 100
-    return cuota.valor_cuota * tasa_diaria
+    return (base if base is not None else cuota.valor_cuota) * tasa_diaria
 
 
 def parametros_mora(db: Session) -> dict:
@@ -77,28 +105,48 @@ def mora_vigente_cuota(
     p = parametros or parametros_mora(db)
     dias_gracia = p["dias_gracia"]
 
+    # Base de mora según la política del préstamo (snapshot o configuración).
+    base_mora = p.get("base_mora")
+    bases_cache = p.get("_bases_mora")
+    if bases_cache is not None and cuota.prestamo_id in bases_cache:
+        base_mora = bases_cache[cuota.prestamo_id]
+    elif base_mora is None:
+        base_mora = resolver_base_mora(db, cuota)
+
     dias_atraso = 0
     dias_mora = 0
-    if cuota.estado != "pagado" and cuota.fecha_vencimiento and cuota.fecha_vencimiento < hoy:
+    if not es_saldada(cuota.estado) and cuota.fecha_vencimiento and cuota.fecha_vencimiento < hoy:
         dias_atraso = (hoy - cuota.fecha_vencimiento).days
         inicio_mora = cuota.fecha_vencimiento + timedelta(days=dias_gracia)
         if hoy > inicio_mora:
             dias_mora = (hoy - inicio_mora).days
 
-    if dias_mora <= 0:
+    if dias_mora <= 0 or base_mora == "sin_mora":
         valor = 0.0
         valor_diario = 0.0
-    elif p["modo"] == "fijo":
-        valor_diario = p["valor_fijo"]
-        valor = round(valor_diario * dias_mora, 2)
     else:
-        base = cuota.valor_cuota or 0.0
-        tasa = p["tasa_diaria_pct"] / 100
-        valor_diario = round(base * tasa, 2)
-        if p["tipo"] == "compuesta":
-            valor = round(base * ((1 + tasa) ** dias_mora - 1), 2)
+        if base_mora == "sobre_capital":
+            from app.services.pago import _abonos_cuota
+
+            abonos = _abonos_cuota(db, cuota.id)
+            base = max(0.0, round((cuota.capital or 0.0) - abonos["capital"], 2))
         else:
+            # sobre_cuota (default histórico): valor total de la cuota.
+            base = cuota.valor_cuota or 0.0
+
+        if base <= 0:
+            valor = 0.0
+            valor_diario = 0.0
+        elif p["modo"] == "fijo":
+            valor_diario = p["valor_fijo"]
             valor = round(valor_diario * dias_mora, 2)
+        else:
+            tasa = p["tasa_diaria_pct"] / 100
+            valor_diario = round(base * tasa, 2)
+            if p["tipo"] == "compuesta":
+                valor = round(base * ((1 + tasa) ** dias_mora - 1), 2)
+            else:
+                valor = round(valor_diario * dias_mora, 2)
 
     return {
         "valor": valor,
@@ -110,6 +158,7 @@ def mora_vigente_cuota(
         "modo": p["modo"],
         "tipo": p["tipo"],
         "tasa_diaria_pct": p["tasa_diaria_pct"],
+        "base_mora": base_mora,
         "fecha_vencimiento": cuota.fecha_vencimiento,
     }
 
@@ -122,6 +171,13 @@ def mora_vigente_prestamo(
     """Mora vigente agregada de un conjunto de cuotas (mismo día, misma config)."""
     hoy = hoy or date.today()
     p = parametros_mora(db)
+    # Base de mora por préstamo (snapshot de política): se resuelve una vez
+    # por préstamo en lugar de una consulta por cuota.
+    bases: dict[int, str] = {}
+    for c in cuotas:
+        if c.prestamo_id not in bases:
+            bases[c.prestamo_id] = resolver_base_mora(db, c)
+    p = {**p, "_bases_mora": bases}
     detalle = [mora_vigente_cuota(db, c, hoy=hoy, parametros=p) for c in cuotas]
     return {
         "total": round(sum(m["valor"] for m in detalle), 2),
@@ -144,7 +200,7 @@ def mora_vigente_total(db: Session, hoy: date | None = None) -> dict:
             Prestamo,
         )
         .filter(
-            PrestamoCuota.estado.in_(["pendiente", "vencido", "parcial"]),
+            PrestamoCuota.estado.in_(ESTADOS_PENDIENTES),
             PrestamoCuota.fecha_vencimiento < hoy,
         )
         .all()
@@ -238,16 +294,25 @@ def calcular_mora(db: Session, cuota: PrestamoCuota, pago: Pago = None, tasa_for
     (mora_vigente_cuota), de forma que lo registrado nunca diverge de lo
     mostrado. Respeta días de gracia, modo porcentaje/fijo y simple/compuesta.
     """
-    # Si cuota está pagada, no hay mora
-    if cuota.estado == "pagado":
+    # Si cuota está saldada (pagada o capital trasladado), no hay mora
+    if es_saldada(cuota.estado):
         return None
     
     # Si la fecha de vencimiento aún no llegó, no hay mora
     if cuota.fecha_vencimiento >= date.today():
         return None
     
-    # Caso especial: cuota parcial pero intereses ya cubiertos
-    if cuota.estado == "parcial" and pago and pago.interes_pagado == cuota.interes:
+    base_mora = resolver_base_mora(db, cuota)
+    # Caso especial histórico: cuota parcial pero intereses ya cubiertos no
+    # genera mora. Se mantiene solo para base "sobre_cuota"; con
+    # "sobre_capital" la mora se calcula sobre el capital pendiente aunque
+    # el interés esté cubierto (regla del prestamista).
+    if (
+        cuota.estado == "parcial"
+        and pago
+        and pago.interes_pagado == cuota.interes
+        and base_mora != "sobre_capital"
+    ):
         return None
 
     vigente = mora_vigente_cuota(db, cuota)
@@ -329,7 +394,7 @@ def procesar_moras(db: Session, tasa_diaria: float = None):
     """
     
     query = db.query(PrestamoCuota).filter(
-        PrestamoCuota.estado != "pagado"
+        PrestamoCuota.estado.in_(ESTADOS_PENDIENTES)
     )
     query = aplicar_filtro_usuario(query, PrestamoCuota)
 

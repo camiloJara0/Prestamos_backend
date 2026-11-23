@@ -14,6 +14,10 @@ class PagoCreate(BaseModel):
     interes_pagado: float
     mora_pagada: float = 0.0
     observaciones: Optional[str] = None
+    # Opt-in: el servidor recalcula capital/interés/mora según la prioridad
+    # de la política de pago del préstamo. Solo lo envía el formulario;
+    # importación, pasarela y conciliación mantienen su propio reparto.
+    aplicar_prioridad: bool = False
 
 
 class PagoDevolucionCreate(BaseModel):

@@ -1,3 +1,4 @@
+import json
 import os
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, inspect, text, event
@@ -145,6 +146,17 @@ def _asegurar_parametros_base():
         ("mora_tipo", "porcentaje", "Modo de mora: 'porcentaje' o 'fijo'", "string"),
         ("mora_valor_fijo", "0", "Valor fijo de mora por día cuando mora_tipo = 'fijo'", "float"),
         ("mora_tipo_calculo", "simple", "Tipo de cálculo de mora: 'simple' (lineal) o 'compuesta'", "string"),
+        (
+            "politica_pago_interes",
+            json.dumps({
+                "comportamiento": "mantener_parcial",
+                "prioridad": "mora_interes_capital",
+                "base_mora": "sobre_cuota",
+                "nueva_cuota_interes": "solo_capital",
+            }, ensure_ascii=False),
+            "Política de pago parcial de intereses (JSON): comportamiento, prioridad, base_mora, nueva_cuota_interes",
+            "string",
+        ),
     ]
     with SessionLocal() as db:
         existentes = {c.clave for c in db.query(ConfiguracionSistema).all()}

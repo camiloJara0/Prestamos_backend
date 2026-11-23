@@ -1,5 +1,6 @@
 import json
 from datetime import date
+from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
@@ -112,15 +113,23 @@ def listar_pagos(
 @router.get("/deuda", summary="Deuda vigente de una cuota (tiempo real)")
 def resumen_deuda(
     cuota_id: int = Query(..., description="Cuota a evaluar"),
+    valor: Optional[float] = Query(
+        None,
+        gt=0,
+        description="Si se envía, devuelve además el desglose sugerido para ese monto según la prioridad configurada",
+    ),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """Deuda al día de hoy de una cuota: capital pendiente, interés corriente,
-    mora acumulada y total a pagar.
+    mora acumulada, total a pagar y la política de pago de intereses vigente.
 
     La mora se calcula en tiempo real con la configuración personalizada del
     usuario (días de gracia, porcentaje o valor fijo, simple o compuesta) y no
     requiere que el procesamiento diario haya corrido.
+
+    Con `valor`, se agrega `desglose_sugerido` (capital/interés/mora) según la
+    prioridad de la política del préstamo.
     """
     cuota = db.query(PrestamoCuota).filter(PrestamoCuota.id == cuota_id).first()
     if not cuota:
@@ -135,7 +144,13 @@ def resumen_deuda(
             status_code=404,
             detail="El préstamo de esta cuota no existe o no está disponible.",
         )
-    return resumen_deuda_cuota(db, cuota)
+    resumen = resumen_deuda_cuota(db, cuota)
+    if valor is not None:
+        from app.services.politica_pago import asignar_desglose
+
+        politica = resumen.get("politica") or {}
+        resumen["desglose_sugerido"] = asignar_desglose(resumen, valor, politica)
+    return resumen
 
 
 @router.get("/{pago_id}", response_model=PagoOut)

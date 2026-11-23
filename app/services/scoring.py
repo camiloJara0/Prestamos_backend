@@ -62,7 +62,7 @@ def _scoring_piloto(db: Session, cliente_id: int) -> tuple[float, str, str | Non
         .filter(
             Prestamo.cliente_id == cliente_id,
             Prestamo.usuario_id == dueño,
-            PrestamoCuota.estado.in_(["vencido", "parcial"]),
+            PrestamoCuota.estado.in_(["vencido", "parcial", "prorrogada"]),
         )
         .count()
     )

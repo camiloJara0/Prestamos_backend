@@ -79,8 +79,10 @@ def procesar_extracto_bancario(contenido: bytes, nombre_archivo: str, db: Sessio
             no_encontrados.append(ref)
             continue
 
-        # Si ya figura como PAGADO, no duplicamos el registro
-        if cuota.estado == "pagado":
+        # Si ya figura como PAGADO (o capital trasladado), no duplicamos el registro
+        from app.services.estados_cuota import es_saldada
+
+        if es_saldada(cuota.estado):
             ya_pagados.append({
                 "referencia": ref,
                 "cuota_id": cuota.id,
