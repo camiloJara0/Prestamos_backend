@@ -9,9 +9,12 @@ from datetime import date
 from typing import Optional
 
 from app.db.database import SessionLocal
-from app.schemas.prestamo import PrestamoCreate, PrestamoOut, PrestamoDetalleOut, RenovacionCreate, MarcarPerdidoRequest, ReestructuracionCreate, ReestructuracionOut
+from app.schemas.prestamo import PrestamoCreate, PrestamoOut, PrestamoDetalleOut, RenovacionCreate, MarcarPerdidoRequest, ReestructuracionCreate, ReestructuracionOut, RefinanciacionCreate
 from app.schemas.pagination import PaginatedResponse
 from app.services.prestamo import crear_prestamo, get_prestamos, obtener_prestamo, renovar_prestamo, marcar_prestamo_perdido, ajustar_capital_prestamo, reestructurar_prestamo
+from app.services.refinanciacion import refinanciar_consolidada
+from app.services.acuerdos import crear_acuerdo, listar_acuerdos, cambiar_estado_acuerdo
+from app.schemas.prestamo import AcuerdoCreate, AcuerdoOut
 from app.dependencies.auth import get_current_user, require_rol, get_usuario_id
 from app.services import prestamo as services
 
@@ -58,6 +61,63 @@ def listar(
         fecha_hasta=fecha_hasta,
         busqueda=busqueda,
     )
+
+@router.post("/refinanciar", response_model=PrestamoOut, summary="Refinanciación consolidada (N orígenes → nuevo préstamo)")
+def refinanciar(
+    datos: RefinanciacionCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return refinanciar_consolidada(db, datos, get_usuario_id(current_user), ip_address=_ip(request))
+
+
+@router.post("/{prestamo_id}/acuerdos", response_model=AcuerdoOut, summary="Registrar acuerdo de pago (T4.3)")
+def crear_acuerdo_ep(
+    prestamo_id: int,
+    datos: AcuerdoCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return crear_acuerdo(db, prestamo_id, datos, get_usuario_id(current_user))
+
+
+@router.get("/{prestamo_id}/acuerdos", response_model=list[AcuerdoOut])
+def listar_acuerdos_ep(
+    prestamo_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return listar_acuerdos(db, prestamo_id)
+
+
+@router.patch("/{prestamo_id}/acuerdos/{acuerdo_id}/estado", response_model=AcuerdoOut)
+def cambiar_estado_acuerdo_ep(
+    prestamo_id: int,
+    acuerdo_id: int,
+    estado: str = Query(..., description="pendiente | cumplido | vencido"),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    return cambiar_estado_acuerdo(db, prestamo_id, acuerdo_id, estado)
+
+
+@router.post("/{prestamo_id}/estado-cartera", response_model=PrestamoOut, summary="Estado operativo de cartera (T5.2)")
+def cambiar_estado_cartera_ep(
+    prestamo_id: int,
+    estado: str = Query(..., description="juridico | en_cobranza | demanda | castigado"),
+    motivo: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Transición auditada de estado operativo de cobranza.
+
+    Castigado ≠ condonación: la deuda sigue viva y pagable.
+    """
+    from app.services.cartera import cambiar_estado_cartera
+
+    return cambiar_estado_cartera(db, prestamo_id, estado, motivo, get_usuario_id(current_user))
+
 
 @router.get("/{prestamo_id}", response_model=PrestamoDetalleOut)
 def obtener(prestamo_id: int, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):

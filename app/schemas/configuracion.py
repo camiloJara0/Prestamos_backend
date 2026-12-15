@@ -13,6 +13,9 @@ class ConfiguracionCreate(ConfiguracionBase):
 class ConfiguracionUpdate(BaseModel):
     valor: str
     descripcion: Optional[str] = None
+    # Justificación del cambio (requerida en la práctica para claves
+    # `politica_*`: queda registrada en politicas_historial).
+    justificacion: Optional[str] = None
 
 class ConfiguracionOut(ConfiguracionBase):
     id: int

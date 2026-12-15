@@ -14,6 +14,9 @@ class PrestamoCreate(BaseModel):
     numero_cuotas: int
     fecha_prestamo: Optional[date] = None
     observaciones: Optional[str] = None
+    # Excepciones de política para ESTE préstamo (UI: 'Condiciones
+    # específicas'). Dict por dominio: {"pagos": {...}}. Se valida 422.
+    politica_especifica: Optional[dict] = None
 
 class PrestamoOut(BaseModel):
     id: int
@@ -64,12 +67,32 @@ class PrestamoDetalleOut(PrestamoOut):
     mora_vigente: Optional[dict] = None  # mora/total al día de hoy (tiempo real)
 
 
+class AcuerdoCreate(BaseModel):
+    fecha_compromiso: date
+    monto: float = Field(ge=0)
+    observaciones: Optional[str] = None
+
+
+class AcuerdoOut(BaseModel):
+    id: int
+    prestamo_id: int
+    fecha_compromiso: date
+    monto: float
+    estado: str
+    observaciones: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+
 class RenovacionCreate(BaseModel):
     porcentaje_interes: float
     numero_cuotas: int
     abono: Optional[float] = 0.0
     fecha_renovacion: date
     observaciones: Optional[str] = None
+    # T4.3: requerida cuando la política de renovación pide aprobación manual.
+    aprobada: bool = False
 
 class PrestamoPerdidoOut(BaseModel):
     id: int
@@ -90,6 +113,20 @@ class ReestructuracionCreate(BaseModel):
     porcentaje_interes: float = Field(ge=0, le=100)
     fecha_inicio: date
     motivo: str = Field(min_length=5)
+    # T4.1: congelar la generación de mora N días desde la reestructuración.
+    congelar_mora_dias: Optional[int] = Field(0, ge=0, le=365)
+
+
+class RefinanciacionCreate(BaseModel):
+    """Refinanciación consolidada (T4.2): N orígenes → nuevo préstamo."""
+    prestamos_ids: list[int]
+    porcentaje_interes: float = Field(ge=0, le=100)
+    numero_cuotas: int = Field(ge=1, le=120)
+    fecha: Optional[date] = None
+    incluir_interes_vencido: bool = False
+    incluir_mora: bool = False
+    motivo: Optional[str] = None
+    observaciones: Optional[str] = None
 
 class ReestructuracionOut(BaseModel):
     id: int

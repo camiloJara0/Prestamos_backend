@@ -316,11 +316,15 @@ def _preparar_pago(db, datos: dict) -> tuple[dict, list[ImportacionErrorItem]]:
         ))
         return {}, errores
 
-    capital = round(min(valor, resumen["capital_pendiente"]), 2)
-    resto = round(valor - capital, 2)
-    interes = round(min(resto, resumen["interes_pendiente"]), 2)
-    resto = round(resto - interes, 2)
-    mora = round(min(resto, resumen["mora_pendiente"]), 2)
+    # Desglose con la prioridad de la política del préstamo (Etapa 1: un solo
+    # criterio de distribución para todos los canales).
+    from app.services.politica_pago import asignar_desglose, resolver_politica_prestamo
+
+    politica = resolver_politica_prestamo(db, prestamo)
+    sugerido = asignar_desglose(resumen, valor, politica)
+    capital = sugerido["capital_pagado"]
+    interes = sugerido["interes_pagado"]
+    mora = sugerido["mora_pagada"]
 
     pago = {
         "prestamo_id": prestamo.id,

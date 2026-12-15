@@ -2,9 +2,11 @@
 # calcula interes, monto total, genera cuotas y registra movimiento de capital
 # usa transacciones para garantizar consistencia en la DB
 
+import json
 import logging
 import secrets
 import string
+from app.utils.dinero import a_decimal, a_float
 
 from sqlalchemy.orm import Session, selectinload
 from fastapi import HTTPException
@@ -21,14 +23,80 @@ from app.utils.pagination import paginate
 logger = logging.getLogger(__name__)
 
 
-def _politica_desembolso(db: Session, usuario_id: int | None) -> str | None:
-    """JSON de la política de pago de intereses a congelar en el préstamo nuevo."""
-    try:
-        from app.services.politica_pago import politica_para_desembolso
+def _d(monto) -> float:
+    """Redondeo a centavos en Decimal (Etapa 1, cierre).
 
-        return politica_para_desembolso(db, usuario_id)
-    except Exception:  # noqa: BLE001 - el desembolso no debe fallar por esto
-        logger.exception("No se pudo resolver la política de pago para el desembolso")
+    Reemplaza `round()` de Python (redondeo bancario) por ROUND_HALF_UP,
+    alineando el backend con el frontend y eliminando divergencias de
+    centavos por punto flotante en la generación de cronogramas.
+    """
+    from app.utils.dinero import a_float, redondear
+
+    return a_float(redondear(monto))
+
+
+def _redondeo_financiero(db: Session, monto: float) -> float:
+    """Redondeo financiero configurable (T3.5): unidad y modo desde config.
+
+    Clave `redondeo_financiero` JSON: {"unidad": 1|10|100|..., "modo":
+    "medio_arriba"|"bancario"}. Default unidad=1 → sin cambio. Aplica al
+    valor de cuota regular; la última absorbe el residuo (cuadre intacto).
+    """
+    try:
+        import json as _json
+        from app.services.configuracion import resolver_parametro
+        from app.utils.dinero import a_float, redondear_a_unidad
+
+        valor, _origen = resolver_parametro(db, "redondeo_financiero", None)
+        datos = _json.loads(valor) if valor else {}
+        unidad = int(datos.get("unidad") or 1)
+        modo = datos.get("modo", "medio_arriba")
+        return a_float(redondear_a_unidad(monto, unidad, modo))
+    except Exception:  # noqa: BLE001 - sin redondeo especial si falla la config
+        return round(monto, 2)
+
+
+def _construir_snapshot(
+    db: Session,
+    usuario_id: int | None,
+    overrides: dict | None = None,
+    tipo_prestamo=None,
+) -> str | None:
+    """JSON completo de políticas a congelar en el préstamo nuevo (T2.2).
+
+    Cascada: override del USUARIO → TIPO DE PRÉSTAMO → global → default.
+    `overrides` permite excepciones por préstamo (UI: 'Condiciones
+    específicas'); cada dominio se valida (422 ante valores inválidos).
+    El desembolso nunca falla por la resolución de política, pero un
+    override inválido SÍ se rechaza (es una decisión explícita del usuario).
+    """
+    try:
+        import json as _json
+        from app.services import politicas as politicas_svc
+
+        base = politicas_svc.resolver_todas(db, usuario_id, tipo_prestamo)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo resolver la política para el desembolso")
+        return None
+
+    for dominio, datos in (overrides or {}).items():
+        base[dominio] = politicas_svc.validar_dominio(dominio, datos)
+    return _json.dumps(base, ensure_ascii=False)
+
+
+def _politica_legacy(snapshot: str | None) -> str | None:
+    """Espejo del dominio 'pagos' en `politica_pago` (compatibilidad de lectura).
+
+    Devuelve el JSON SERIALIZADO del dominio 'pagos' (el formato legacy que
+    `resolver_politica_prestamo` espera): el snapshot completo es
+    {"pagos": {...}, ...}; el espejo es '{"comportamiento": ...}'.
+    """
+    if not snapshot:
+        return None
+    try:
+        datos = json.loads(snapshot).get("pagos")
+        return json.dumps(datos, ensure_ascii=False) if isinstance(datos, dict) else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -88,8 +156,8 @@ def calcular_interes_total(
     """
     if aplicacion == "mensual":
         meses = max(1, round(numero_cuotas * dias_entre_cuotas / 30))
-        return round(capital * (porcentaje / 100) * meses, 2)
-    return round(capital * (porcentaje / 100) * numero_cuotas, 2)
+        return _d(a_decimal(capital) * a_decimal(porcentaje) / 100 * meses)
+    return _d(a_decimal(capital) * a_decimal(porcentaje) / 100 * numero_cuotas)
 
 
 def simular_prestamo(
@@ -236,6 +304,9 @@ def crear_prestamo(db: Session, prestamo: PrestamoCreate, usuario_id: int, ip_ad
     if not capital or capital.monto_total < prestamo.capital_prestado:
         raise HTTPException(status_code=400, detail="Capital insuficiente para otorgar el préstamo")
 
+    snapshot_politica = _construir_snapshot(
+        db, dueño, getattr(prestamo, "politica_especifica", None), tipo_prestamo
+    )
     db_prestamo = Prestamo(
         cliente_id=prestamo.cliente_id,
         tipo_prestamo_id=prestamo.tipo_prestamo_id,
@@ -245,9 +316,11 @@ def crear_prestamo(db: Session, prestamo: PrestamoCreate, usuario_id: int, ip_ad
         numero_cuotas=prestamo.numero_cuotas,
         estado="activo",
         usuario_id=dueño,
-        # Política de pago de intereses congelada al desembolso: cambios
-        # futuros de la configuración no afectan este préstamo.
-        politica_pago=_politica_desembolso(db, dueño),
+        # Políticas congeladas al desembolso: cambios futuros de la
+        # configuración no afectan este préstamo. `politica_pago` queda como
+        # espejo legacy del dominio 'pagos' hasta migrar todas las lecturas.
+        politica_json=snapshot_politica,
+        politica_pago=_politica_legacy(snapshot_politica),
     )
     
     db_prestamo.interes_total = calcular_interes_total(
@@ -257,26 +330,29 @@ def crear_prestamo(db: Session, prestamo: PrestamoCreate, usuario_id: int, ip_ad
         aplicacion=getattr(tipo_prestamo, "aplicacion_interes", "por_pago") or "por_pago",
         dias_entre_cuotas=dias_intervalo(tipo_prestamo),
     )
-    db_prestamo.monto_total = round(prestamo.capital_prestado + db_prestamo.interes_total, 2)
-    db_prestamo.valor_cuota = round(db_prestamo.monto_total / prestamo.numero_cuotas, 2)
+    db_prestamo.monto_total = _d(a_decimal(prestamo.capital_prestado) + a_decimal(db_prestamo.interes_total))
+    # T3.5: redondeo financiero configurable del valor de cuota (unidad 1 = sin cambio).
+    db_prestamo.valor_cuota = _redondeo_financiero(
+        db, _d(a_decimal(db_prestamo.monto_total) / prestamo.numero_cuotas)
+    )
     db_prestamo.saldo_pendiente = db_prestamo.monto_total
-    
+
     db.add(db_prestamo)
     db.flush()
-    
+
     cuota_regular = db_prestamo.valor_cuota
-    interes_regular = round(db_prestamo.interes_total / prestamo.numero_cuotas, 2)
-    capital_regular = round(prestamo.capital_prestado / prestamo.numero_cuotas, 2)
+    interes_regular = _d(a_decimal(db_prestamo.interes_total) / prestamo.numero_cuotas)
+    capital_regular = _d(a_decimal(prestamo.capital_prestado) / prestamo.numero_cuotas)
 
     for i in range(1, prestamo.numero_cuotas + 1):
         fecha_vencimiento = fecha_vencimiento_cuota(
             fecha_base, i, tipo_prestamo.intervalo_pago, tipo_prestamo.intervalo_dias
         )
-        
+
         if i == prestamo.numero_cuotas:
-            val_cuota = round(db_prestamo.monto_total - (cuota_regular * (prestamo.numero_cuotas - 1)), 2)
-            val_interes = round(db_prestamo.interes_total - (interes_regular * (prestamo.numero_cuotas - 1)), 2)
-            val_capital = round(prestamo.capital_prestado - (capital_regular * (prestamo.numero_cuotas - 1)), 2)
+            val_cuota = _d(a_decimal(db_prestamo.monto_total) - a_decimal(cuota_regular) * (prestamo.numero_cuotas - 1))
+            val_interes = _d(a_decimal(db_prestamo.interes_total) - a_decimal(interes_regular) * (prestamo.numero_cuotas - 1))
+            val_capital = _d(a_decimal(prestamo.capital_prestado) - a_decimal(capital_regular) * (prestamo.numero_cuotas - 1))
         else:
             val_cuota = cuota_regular
             val_interes = interes_regular
@@ -469,6 +545,63 @@ def obtener_prestamo(db: Session, prestamo_id: int):
     return query.filter(Prestamo.id == prestamo_id).first()
 
 
+def _elegibilidad_renovacion(db: Session, prestamo_original: Prestamo, renovacion) -> None:
+    """Reglas de elegibilidad de renovación (T4.3, dominio 'renovacion').
+
+    Defaults permisivos (min 0%, sin_vencidas false, aprobación auto): el
+    flujo actual no cambia salvo que el prestamista configure la política.
+    """
+    from app.services import politicas as politicas_svc
+    from app.services.estados_cuota import ESTADOS_PENDIENTES
+    from datetime import date as _date
+
+    politica = politicas_svc.resolver_prestamo(db, prestamo_original, "renovacion")
+    min_pct = politica.get("capital_pagado_min_pct") or 0.0
+    if min_pct > 0:
+        pendientes = (
+            db.query(PrestamoCuota)
+            .filter(
+                PrestamoCuota.prestamo_id == prestamo_original.id,
+                PrestamoCuota.estado.in_(ESTADOS_PENDIENTES),
+            )
+            .all()
+        )
+        capital_pendiente = sum((c.capital or 0.0) for c in pendientes)
+        capital_prestado = prestamo_original.capital_prestado or 0.0
+        pagado_pct = (
+            ((capital_prestado - capital_pendiente) / capital_prestado * 100)
+            if capital_prestado > 0 else 0.0
+        )
+        if pagado_pct < min_pct:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Renovación no elegible: capital pagado {pagado_pct:.1f}% "
+                    f"(mínimo requerido: {min_pct:.1f}%)."
+                ),
+            )
+    if politica.get("exigir_sin_vencidas"):
+        vencidas = (
+            db.query(PrestamoCuota)
+            .filter(
+                PrestamoCuota.prestamo_id == prestamo_original.id,
+                PrestamoCuota.estado.in_(ESTADOS_PENDIENTES),
+                PrestamoCuota.fecha_vencimiento < _date.today(),
+            )
+            .count()
+        )
+        if vencidas > 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Renovación no elegible: el préstamo tiene cuotas vencidas sin pagar.",
+            )
+    if politica.get("aprobacion") == "manual" and not getattr(renovacion, "aprobada", False):
+        raise HTTPException(
+            status_code=400,
+            detail="La política de renovación exige aprobación manual (envía 'aprobada': true).",
+        )
+
+
 def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None, ip_address: str | None = None):
     # IDOR: solo préstamos propios (admin ve todos).
     prestamo_original = aplicar_filtro_usuario(db.query(Prestamo), Prestamo).filter(Prestamo.id == prestamo_id).first()
@@ -480,16 +613,20 @@ def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None,
     dueño = prestamo_original.usuario_id
     tipo_renovacion = db.query(TipoPrestamo).filter(TipoPrestamo.id == prestamo_original.tipo_prestamo_id).first()
 
+    # T4.3: elegibilidad según la política de renovación (defaults permisivos).
+    _elegibilidad_renovacion(db, prestamo_original, renovacion)
+
     saldo = prestamo_original.saldo_pendiente
 
     abono = renovacion.abono or 0.0
     if abono > saldo:
         raise HTTPException(status_code=400, detail="El abono no puede ser mayor al saldo pendiente")
-    capital_nuevo = round(saldo - abono, 2)
+    capital_nuevo = _d(a_decimal(saldo) - a_decimal(abono))
 
-    interes_total = round(capital_nuevo * (renovacion.porcentaje_interes / 100) * renovacion.numero_cuotas, 2)
-    monto_total = round(capital_nuevo + interes_total, 2)
-    valor_cuota = round(monto_total / renovacion.numero_cuotas, 2)
+    interes_total = _d(a_decimal(capital_nuevo) * a_decimal(renovacion.porcentaje_interes) / 100 * renovacion.numero_cuotas)
+    monto_total = _d(a_decimal(capital_nuevo) + a_decimal(interes_total))
+    valor_cuota = _d(a_decimal(monto_total) / renovacion.numero_cuotas)
+    snapshot_politica = _construir_snapshot(db, dueño)
 
     try:
         nuevo_prestamo = Prestamo(
@@ -506,14 +643,15 @@ def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None,
             estado="activo",
             observaciones=renovacion.observaciones,
             usuario_id=dueño,
-            politica_pago=_politica_desembolso(db, dueño),
+            politica_json=snapshot_politica,
+            politica_pago=_politica_legacy(snapshot_politica),
         )
         db.add(nuevo_prestamo)
         db.flush()
 
         cuota_reg = valor_cuota
-        cap_reg = round(capital_nuevo / renovacion.numero_cuotas, 2)
-        int_reg = round(interes_total / renovacion.numero_cuotas, 2)
+        cap_reg = _d(a_decimal(capital_nuevo) / renovacion.numero_cuotas)
+        int_reg = _d(a_decimal(interes_total) / renovacion.numero_cuotas)
 
         for i in range(1, renovacion.numero_cuotas + 1):
             fecha_vencimiento = fecha_vencimiento_cuota(
@@ -523,9 +661,9 @@ def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None,
             )
             
             if i == renovacion.numero_cuotas:
-                v_cuota = round(monto_total - (cuota_reg * (renovacion.numero_cuotas - 1)), 2)
-                v_cap = round(capital_nuevo - (cap_reg * (renovacion.numero_cuotas - 1)), 2)
-                v_int = round(interes_total - (int_reg * (renovacion.numero_cuotas - 1)), 2)
+                v_cuota = _d(a_decimal(monto_total) - a_decimal(cuota_reg) * (renovacion.numero_cuotas - 1))
+                v_cap = _d(a_decimal(capital_nuevo) - a_decimal(cap_reg) * (renovacion.numero_cuotas - 1))
+                v_int = _d(a_decimal(interes_total) - a_decimal(int_reg) * (renovacion.numero_cuotas - 1))
             else:
                 v_cuota = cuota_reg
                 v_cap = cap_reg
@@ -915,6 +1053,32 @@ def reestructurar_prestamo(db: Session, prestamo_id: int, datos, usuario_id: int
 
     db.commit()
     db.refresh(reestructuracion)
+
+    # T4.1: congelar la generación de mora N días desde la reestructuración.
+    # Se escribe en el snapshot del préstamo (dominio 'mora' → suspendida_hasta),
+    # es un cambio EXPLÍCITO y autorizado del proceso de reestructuración y
+    # queda cubierto por la auditoría de esta operación.
+    congelar_dias = int(getattr(datos, "congelar_mora_dias", 0) or 0)
+    if congelar_dias > 0:
+        try:
+            import json as _json
+            from datetime import timedelta as _timedelta
+
+            snap = {}
+            if prestamo.politica_json:
+                try:
+                    snap = _json.loads(prestamo.politica_json)
+                except (TypeError, ValueError):
+                    snap = {}
+            if not isinstance(snap, dict):
+                snap = {}
+            mora_politica = snap.get("mora") if isinstance(snap.get("mora"), dict) else {}
+            mora_politica["suspendida_hasta"] = str(hoy + _timedelta(days=congelar_dias))
+            snap["mora"] = mora_politica
+            prestamo.politica_json = _json.dumps(snap, ensure_ascii=False)
+            db.commit()
+        except Exception:  # noqa: BLE001 - el freeze nunca revierte la reestructuración
+            logger.exception("No se pudo registrar el congelamiento de mora")
 
     from app.services.auditoria import registrar_auditoria
     registrar_auditoria(

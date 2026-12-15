@@ -40,6 +40,8 @@ COMPORTAMIENTOS = (
 )
 PRIORIDADES = ("mora_interes_capital", "interes_mora_capital", "capital_interes", "personalizada")
 BASES_MORA = ("sobre_cuota", "sobre_capital", "sin_mora")
+SOBRANTES = ("rechazar",)
+MULTI_CUOTA = ("manual", "fifo")
 VARIANTES_NUEVA_CUOTA = (
     "solo_capital",
     "capital_interes",
@@ -47,6 +49,9 @@ VARIANTES_NUEVA_CUOTA = (
     "condiciones_originales",
 )
 ORDEN_COMPONENTES = ("mora", "interes", "capital")
+# Clave de salida por concepto ('mora_pagada' es irregular; el resto '_pagado').
+# Conceptos nuevos (seguros/comisiones/gastos, Etapa 5) se agregan aquí.
+CLAVE_SALIDA = {"mora": "mora_pagada", "interes": "interes_pagado", "capital": "capital_pagado"}
 
 POLITICA_DEFAULT = {
     "comportamiento": "mantener_parcial",
@@ -55,6 +60,13 @@ POLITICA_DEFAULT = {
     "extension_periodos": 1,
     "nueva_cuota_interes": "condiciones_originales",
     "orden_personalizado": ["mora", "interes", "capital"],
+    # Qué hacer cuando el pago excede la deuda pendiente de la cuota.
+    # Etapa 1 solo implementa "rechazar"; saldo_favor/siguiente_cuota en Etapa 3.
+    "sobrante": "rechazar",
+    # Distribución entre varias cuotas vencidas (T3.2):
+    # manual = un pago por cuota (histórico); fifo = el exceso de la cuota
+    # principal derrama hacia las siguientes cuotas pendientes en orden.
+    "multi_cuota": "manual",
 }
 
 
@@ -106,6 +118,16 @@ def validar_politica(datos: dict) -> dict:
             status_code=422,
             detail=f"Variante de nueva cuota inválida. Opciones: {', '.join(VARIANTES_NUEVA_CUOTA)}",
         )
+    if datos.get("sobrante", "rechazar") not in SOBRANTES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Política de sobrante inválida. Opciones: {', '.join(SOBRANTES)}",
+        )
+    if datos.get("multi_cuota", "manual") not in MULTI_CUOTA:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Distribución multi-cuota inválida. Opciones: {', '.join(MULTI_CUOTA)}",
+        )
     try:
         periodos = int(datos["extension_periodos"])
     except (TypeError, ValueError):
@@ -136,48 +158,32 @@ def validar_politica_json(valor: str) -> str:
 
 
 def resolver_politica_config(db: Session, usuario_id: int | None = None) -> dict:
-    """Política configurada: override del prestamista → global → default.
+    """Política configurada del dominio 'pagos': override → global → default.
 
-    Con `usuario_id` explícito consulta directamente su override (se usa al
-    desembolsar, sin depender del ContextVar de la request).
+    Delega en el motor general `politicas.py` (fuente única de resolución).
     """
-    if usuario_id is not None:
-        from app.models.models import ConfiguracionUsuario
+    from app.services.politicas import resolver_config
 
-        propio = (
-            db.query(ConfiguracionUsuario)
-            .filter(
-                ConfiguracionUsuario.usuario_id == usuario_id,
-                ConfiguracionUsuario.clave == CLAVE_CONFIG,
-                ConfiguracionUsuario.activo == True,
-            )
-            .first()
-        )
-        if propio is not None:
-            return fusionar(_cargar(propio.valor))
-
-    from app.services.configuracion import resolver_parametro
-
-    valor, _origen = resolver_parametro(db, CLAVE_CONFIG, None)
-    return fusionar(_cargar(valor))
+    return resolver_config(db, "pagos", usuario_id)
 
 
 def resolver_politica_prestamo(db: Session, prestamo: Prestamo) -> dict:
-    """Política EFECTIVA de un préstamo: snapshot al desembolso → config.
+    """Política EFECTIVA del dominio 'pagos' para un préstamo.
 
-    Es el punto único de lectura durante el registro de pagos.
+    Delega en el motor general: snapshot `politica_json` (manda) →
+    `politica_pago` legacy → configuración vigente. Es el punto único de
+    lectura durante el registro de pagos.
     """
-    if prestamo.politica_pago:
-        snapshot = fusionar(_cargar(prestamo.politica_pago))
-        # Claves nuevas agregadas después del desembolso se completan con
-        # default, no con la config vigente (el snapshot manda).
-        return snapshot
-    return resolver_politica_config(db)
+    from app.services.politicas import resolver_prestamo
+
+    return resolver_prestamo(db, prestamo, "pagos")
 
 
 def politica_para_desembolso(db: Session, usuario_id: int | None = None) -> str:
-    """Política a congelar en el préstamo nuevo (JSON serializado)."""
-    return json.dumps(resolver_politica_config(db, usuario_id), ensure_ascii=False)
+    """Política a congelar en el préstamo nuevo: TODOS los dominios (JSON)."""
+    from app.services.politicas import politica_para_desembolso as congelar
+
+    return congelar(db, usuario_id)
 
 
 # ---------------------------------------------------------------------------
@@ -212,29 +218,31 @@ def _orden_prioridad(politica: dict) -> list[str]:
 
 
 def asignar_desglose(resumen: dict, valor: float, politica: dict) -> dict:
-    """Reparte `valor` entre mora/interés/capital según la prioridad configurada.
+    """Reparte `valor` entre los conceptos según la prioridad configurada.
 
-    Cada componente se cubre hasta su pendiente; el exceso (si lo hay) va al
-    último componente del orden para que el desglose siempre cuadre.
+    Waterfall genérico (T3.1): los conceptos válidos se declaran en
+    `ORDEN_COMPONENTES` (hoy mora/interes/capital; `conceptos_cargo` de
+    seguros/comisiones/gastos se pluga aquí en Etapa 5). Cada concepto se
+    cubre hasta su pendiente (`<concepto>_pendiente` en `resumen`); el
+    exceso (si lo hay) va al último componente del orden.
     """
     valor = round(max(float(valor or 0.0), 0.0), 2)
     orden = _orden_prioridad(politica)
     pendientes = {
-        "mora": max(0.0, round(float(resumen.get("mora_pendiente") or 0.0), 2)),
-        "interes": max(0.0, round(float(resumen.get("interes_pendiente") or 0.0), 2)),
-        "capital": max(0.0, round(float(resumen.get("capital_pendiente") or 0.0), 2)),
+        concepto: max(0.0, round(float(resumen.get(f"{concepto}_pendiente") or 0.0), 2))
+        for concepto in orden
     }
-    salida = {"capital_pagado": 0.0, "interes_pagado": 0.0, "mora_pagada": 0.0}
-    clave = {"capital": "capital_pagado", "interes": "interes_pagado", "mora": "mora_pagada"}
+    salida = {CLAVE_SALIDA[concepto]: 0.0 for concepto in orden}
 
     resto = valor
-    for componente in orden:
-        tomar = round(min(resto, pendientes[componente]), 2)
+    for concepto in orden:
+        tomar = round(min(resto, pendientes[concepto]), 2)
         if tomar > 0:
-            salida[clave[componente]] = round(salida[clave[componente]] + tomar, 2)
+            clave_salida = CLAVE_SALIDA[concepto]
+            salida[clave_salida] = round(salida[clave_salida] + tomar, 2)
             resto = round(resto - tomar, 2)
     if resto > 0.009:
-        ultimo = clave[orden[-1]]
+        ultimo = CLAVE_SALIDA[orden[-1]]
         salida[ultimo] = round(salida[ultimo] + resto, 2)
     return salida
 

@@ -12,7 +12,7 @@ from app.services.pago import registrar_pago
 
 def extraer_referencias_de_bytes(contenido: bytes, extension: str) -> set[str]:
     """
-    Extrae todas las cadenas que coincidan con el patrón REF-P... 
+    Extrae todas las cadenas que coincidan con el patrón REF-P...
     desde archivos PDF, Excel (.xlsx/.xls) o CSV.
     """
     referencias = set()
@@ -47,6 +47,52 @@ def extraer_referencias_de_bytes(contenido: bytes, extension: str) -> set[str]:
     return referencias
 
 
+def _texto_de_bytes(contenido: bytes, extension: str) -> str:
+    """Texto plano unificado del extracto (PDF/Excel/CSV) para buscar montos."""
+    if extension == ".pdf":
+        with pdfplumber.open(io.BytesIO(contenido)) as pdf:
+            return "\n".join((page.extract_text() or "") for page in pdf.pages)
+    if extension in (".xlsx", ".xls"):
+        dict_hojas = pd.read_excel(io.BytesIO(contenido), sheet_name=None, dtype=str)
+        return "\n".join(df.astype(str).to_string() for df in dict_hojas.values())
+    if extension == ".csv":
+        # Texto CRUDO: reformatear con pandas corrompería los montos
+        # (reasigna columnas y trunca decimales).
+        return contenido.decode("utf-8", errors="ignore")
+    return ""
+
+
+def extraer_movimientos(contenido: bytes, extension: str) -> dict[str, float]:
+    """Referencias con el MONTO del extracto (T6.2, conciliación con montos).
+
+    Busca cada referencia y captura el primer valor monetario cercano en la
+    misma línea (formatos $1.234.567,89 | 1234567.89 | $ 1,234,567.89).
+    Sin monto legible, la referencia no entra (fallback al valor de cuota).
+    """
+    texto = _texto_de_bytes(contenido, extension)
+    if not texto:
+        return {}
+    patron = re.compile(
+        r"(REF-P\d+C\d+(?:-[A-Z0-9]+)?)\D*?((?:\$?\s?\d{1,3}(?:[.,]\d{3}){2}(?:[.,]\d{2})?)|(?:\$?\s?\d+(?:[.,]\d{1,2})?))"
+    )
+    movimientos: dict[str, float] = {}
+    for ref, valor_texto in patron.findall(texto):
+        crudo = valor_texto.replace("$", "").strip()
+        # Formato latino (punto=millares, coma=decimales) vs anglo.
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{2})?", crudo):
+            crudo = crudo.replace(".", "").replace(",", ".")
+        else:
+            crudo = crudo.replace(",", "")
+        try:
+            monto = round(float(crudo), 2)
+        except ValueError:
+            continue
+        if monto <= 0:
+            continue
+        movimientos.setdefault(ref, monto)
+    return movimientos
+
+
 def procesar_extracto_bancario(contenido: bytes, nombre_archivo: str, db: Session, usuario_id: int) -> dict:
     """
     Lee el extracto (PDF o Excel), cruza las referencias de pago y 
@@ -56,8 +102,12 @@ def procesar_extracto_bancario(contenido: bytes, nombre_archivo: str, db: Sessio
     if ext not in [".pdf", ".xlsx", ".xls", ".csv"]:
         raise ValueError("Formato no soportado. Debe ser un archivo PDF, Excel (.xlsx/.xls) o CSV.")
 
-    # 1. Extraer las referencias únicas encontradas en el documento
+    # 1. Extraer las referencias únicas y los MONTOS del extracto (T6.2)
     referencias_encontradas = extraer_referencias_de_bytes(contenido, ext)
+    try:
+        montos = extraer_movimientos(contenido, ext)
+    except Exception:  # noqa: BLE001 - sin montos la conciliación sigue por valor de cuota
+        montos = {}
 
     pagados_auto = []
     ya_pagados = []
@@ -96,16 +146,35 @@ def procesar_extracto_bancario(contenido: bytes, nombre_archivo: str, db: Sessio
             no_encontrados.append(ref)
             continue
         
+        # Desglose real según la política del préstamo (Etapa 1): el monto
+        # depositado se reparte entre mora/interés/capital pendientes en lugar
+        # de cargarse íntegro a capital (distorsionaba la caja y los reportes).
+        from app.services.pago import resumen_deuda_cuota
+        from app.services.politica_pago import asignar_desglose, resolver_politica_prestamo
+
+        resumen = resumen_deuda_cuota(db, cuota)
+        politica = resolver_politica_prestamo(db, prestamo)
+        total_exigible = round(resumen["total_a_pagar"], 2)
+        # T6.2: si el extracto trae monto, manda (limitado a la deuda real);
+        # sin monto legible se conserva el valor de cuota histórico.
+        monto_extracto = montos.get(ref)
+        valor_referencia = monto_extracto if monto_extracto is not None else round(cuota.valor_cuota or 0.0, 2)
+        valor = min(valor_referencia, total_exigible)
+        if valor <= 0:
+            no_encontrados.append(ref)
+            continue
+        sugerido = asignar_desglose(resumen, valor, politica)
+
         pago_schema = PagoCreate(
             prestamo_id=cuota.prestamo_id,
             cliente_id=prestamo.cliente_id,
             cuota_id=cuota.id,
             tipo_pago_id=1,  # ID correspondiente a Transferencia / Extracto Bancario
             fecha_pago=str(cuota.fecha_vencimiento),
-            valor_pagado=cuota.valor_cuota,
-            capital_pagado=cuota.valor_cuota,
-            interes_pagado=0.0,
-            mora_pagada=0.0,
+            valor_pagado=valor,
+            capital_pagado=sugerido["capital_pagado"],
+            interes_pagado=sugerido["interes_pagado"],
+            mora_pagada=sugerido["mora_pagada"],
             observaciones=f"Pago automático por conciliación de extracto bancario ({ref})"
         )
 
@@ -114,7 +183,7 @@ def procesar_extracto_bancario(contenido: bytes, nombre_archivo: str, db: Sessio
         pagados_auto.append({
             "referencia": ref,
             "cuota_id": cuota.id,
-            "monto_pagado": cuota.valor_cuota,
+            "monto_pagado": valor,
             "pago_id": nuevo_pago.id,
             "estado": "PAGADO_AUTOMATICO"
         })

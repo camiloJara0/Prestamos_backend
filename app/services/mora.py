@@ -8,6 +8,13 @@ from app.services.estados_cuota import ESTADOS_PENDIENTES, es_saldada
 from datetime import date, timedelta
 
 
+def _dmonto(m) -> float:
+    """Redondeo a centavos en Decimal (Etapa 1, cierre): alinea con el FE."""
+    from app.utils.dinero import a_float, redondear
+
+    return a_float(redondear(m))
+
+
 def obtener_parametro_config(db: Session, clave: str, default_value: str = "0.0") -> float:
     """Obtiene un parámetro de configuración (override del usuario → global), retorna float"""
     from app.services.configuracion import resolver_parametro
@@ -29,6 +36,28 @@ def obtener_parametro_texto(db: Session, clave: str, default_value: str = "") ->
     if valor is None:
         return default_value
     return str(valor).strip()
+
+
+def _mora_suspendida_hasta(db: Session, prestamo) -> date | None:
+    """Suspensión de mora congelada en el snapshot (reestructuración, T4.1).
+
+    `politica_json["mora"]["suspendida_hasta"]` = fecha ISO hasta la que NO
+    se genera mora. Solo nace del snapshot: la config global no suspende.
+    """
+    if prestamo is None:
+        return None
+    import json
+    from app.services.politicas import _snapshot_prestamo
+
+    snap = _snapshot_prestamo(prestamo)
+    mora_pol = snap.get("mora") if isinstance(snap.get("mora"), dict) else {}
+    texto = (mora_pol or {}).get("suspendida_hasta")
+    if not texto:
+        return None
+    try:
+        return date.fromisoformat(str(texto))
+    except (TypeError, ValueError):
+        return None
 
 
 def resolver_base_mora(db: Session, cuota: PrestamoCuota) -> str:
@@ -74,17 +103,60 @@ def valor_mora_diaria(db: Session, cuota: PrestamoCuota, tasa_forzada: float | N
     return (base if base is not None else cuota.valor_cuota) * tasa_diaria
 
 
+def tasa_escalonada(escalonas: list | None, dias_mora: int, tasa_default: float) -> float:
+    """Tasa diaria según el tramo de días de atraso (T3.4). Función pura.
+
+    `escalonas` = [{"dias_desde": 1, "tasa": 2}, {"dias_desde": 31, "tasa": 4}]
+    Gana el tramo con el `dias_desde` más alto que ya se alcanzó.
+    """
+    if not escalonas:
+        return tasa_default
+    tramos = []
+    for e in escalonas:
+        if not isinstance(e, dict):
+            continue
+        try:
+            dias_raw = e.get("dias_desde")
+            dias_desde = int(dias_raw) if dias_raw is not None else 1
+            tasa = float(e.get("tasa") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if dias_desde < 1 or tasa < 0:
+            continue
+        tramos.append((dias_desde, tasa))
+    if not tramos:
+        return tasa_default
+    aplicable = max((t for d, t in tramos if dias_mora >= d), default=None)
+    return float(aplicable) if aplicable is not None else tasa_default
+
+
+def _cargar_escalonas(db: Session) -> list:
+    """Tramos de mora escalonada desde la config (JSON opcional)."""
+    import json
+
+    texto = obtener_parametro_texto(db, "mora_escalonas", "")
+    if not texto:
+        return []
+    try:
+        datos = json.loads(texto)
+        return datos if isinstance(datos, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
 def parametros_mora(db: Session) -> dict:
     """Configuración de mora vigente del usuario (para calcular y mostrar)."""
     return {
         # 'porcentaje' (% de la cuota/día) o 'fijo' (monto por día)
         "modo": (obtener_parametro_texto(db, "mora_tipo", "porcentaje") or "porcentaje").lower(),
-        # 'simple' (lineal) o 'compuesta' (interés sobre interés) — preparado
+        # 'simple' (lineal) o 'compuesta' (interés sobre interés) - preparado
         # para futuras ampliaciones.
         "tipo": (obtener_parametro_texto(db, "mora_tipo_calculo", "simple") or "simple").lower(),
         "tasa_diaria_pct": obtener_parametro_config(db, "tasa_mora_diaria", "0.5"),
         "valor_fijo": obtener_parametro_config(db, "mora_valor_fijo", "0.0"),
         "dias_gracia": int(obtener_parametro_config(db, "dias_gracia_mora", "3")),
+        # Mora escalonada (T3.4): tramos [{dias_desde, tasa}] opcionales.
+        "escalonas": _cargar_escalonas(db),
     }
 
 
@@ -113,6 +185,15 @@ def mora_vigente_cuota(
     elif base_mora is None:
         base_mora = resolver_base_mora(db, cuota)
 
+    # Suspensión de mora (T4.1): la reestructuración puede congelarla N días.
+    # Tasa efectiva (inicializada con la plana; el tramo escalonado la
+    # sustituye más abajo cuando aplica).
+    tasa_pct = p["tasa_diaria_pct"]
+
+    suspendida_hasta = _mora_suspendida_hasta(db, cuota.prestamo)
+    if suspendida_hasta is not None and hoy <= suspendida_hasta:
+        base_mora = "sin_mora"
+
     dias_atraso = 0
     dias_mora = 0
     if not es_saldada(cuota.estado) and cuota.fecha_vencimiento and cuota.fecha_vencimiento < hoy:
@@ -129,24 +210,29 @@ def mora_vigente_cuota(
             from app.services.pago import _abonos_cuota
 
             abonos = _abonos_cuota(db, cuota.id)
-            base = max(0.0, round((cuota.capital or 0.0) - abonos["capital"], 2))
+            base = max(0.0, _dmonto((cuota.capital or 0.0) - abonos["capital"]))
         else:
             # sobre_cuota (default histórico): valor total de la cuota.
             base = cuota.valor_cuota or 0.0
+
+        from app.utils.dinero import a_decimal
+
+        # Tasa efectiva (escalonada según el tramo, o plana por defecto).
+        tasa_pct = tasa_escalonada(p.get("escalonas"), dias_mora, p["tasa_diaria_pct"])
 
         if base <= 0:
             valor = 0.0
             valor_diario = 0.0
         elif p["modo"] == "fijo":
             valor_diario = p["valor_fijo"]
-            valor = round(valor_diario * dias_mora, 2)
+            valor = _dmonto(a_decimal(valor_diario) * dias_mora)
         else:
-            tasa = p["tasa_diaria_pct"] / 100
-            valor_diario = round(base * tasa, 2)
+            tasa = tasa_pct / 100
+            valor_diario = _dmonto(a_decimal(base) * a_decimal(tasa))
             if p["tipo"] == "compuesta":
-                valor = round(base * ((1 + tasa) ** dias_mora - 1), 2)
+                valor = _dmonto(a_decimal(base) * ((1 + a_decimal(tasa)) ** dias_mora - 1))
             else:
-                valor = round(valor_diario * dias_mora, 2)
+                valor = _dmonto(a_decimal(valor_diario) * dias_mora)
 
     return {
         "valor": valor,
@@ -157,7 +243,8 @@ def mora_vigente_cuota(
         "en_gracia": dias_atraso > 0 and dias_mora == 0,
         "modo": p["modo"],
         "tipo": p["tipo"],
-        "tasa_diaria_pct": p["tasa_diaria_pct"],
+        "tasa_diaria_pct": p.get("tasa_diaria_pct"),
+        "tasa_aplicada_pct": round(tasa_pct, 4) if p["modo"] == "porcentaje" else None,
         "base_mora": base_mora,
         "fecha_vencimiento": cuota.fecha_vencimiento,
     }
@@ -413,5 +500,31 @@ def procesar_moras(db: Session, tasa_diaria: float = None):
         mora = calcular_mora(db, cuota, pago, tasa_forzada=cuota_valor_forzado)
         if mora:
             moras_generadas.append(mora)
-    
+
+    # T4.3: tras la facturación diaria de mora, la capitalización del
+    # interés vencido no pagado (si la política del préstamo la habilita).
+    try:
+        from app.services.capitalizacion import procesar_capitalizacion
+
+        capitalizadas = procesar_capitalizacion(db, date.today())
+        if capitalizadas:
+            print(f"Capitalización: {capitalizadas} cuota(s) con interés trasladado")
+    except Exception:  # noqa: BLE001 - la capitalización nunca rompe el cron de mora
+        import logging
+
+        logging.getLogger(__name__).exception("Error en capitalización de interés vencido")
+
+    # T5.2: castigo automático de cartera por días de atraso
+    # (politica_cartera.castigo_auto_dias; 0 = nunca automático).
+    try:
+        from app.services.cartera import procesar_castigos
+
+        castigados = procesar_castigos(db, date.today())
+        if castigados:
+            print(f"Cartera: {castigados} préstamo(s) castigado(s) automáticamente")
+    except Exception:  # noqa: BLE001 - el castigo nunca rompe el cron de mora
+        import logging
+
+        logging.getLogger(__name__).exception("Error en castigo automático de cartera")
+
     return moras_generadas

@@ -9,9 +9,10 @@ from app.db.database import SessionLocal
 from app.core.context import aplicar_filtro_usuario
 from app.dependencies.auth import get_current_user, require_rol
 from app.models import IdempotencyKey, PrestamoCuota, Prestamo, Cliente, Pago, Usuario
-from app.schemas.pago import PagoCreate, PagoOut, PagoDevolucionCreate, PagoHistorialOut
+from app.schemas.pago import PagoCreate, PagoOut, PagoDevolucionCreate, PagoHistorialOut, AbonoCreate
 from app.schemas.pagination import PaginatedResponse
 from app.services.pago import get_pagos, registrar_pago, devolver_pago, resumen_deuda_cuota
+from app.services.abonos import registrar_abono
 from app.utils.pdf_generator import generar_recibo_pdf_bytes
 
 router = APIRouter(prefix="/pagos", tags=["Pagos"])
@@ -151,6 +152,21 @@ def resumen_deuda(
         politica = resumen.get("politica") or {}
         resumen["desglose_sugerido"] = asignar_desglose(resumen, valor, politica)
     return resumen
+
+
+@router.post("/abono", response_model=PagoOut, summary="Abono extraordinario (reducción de plazo)")
+def crear_abono(
+    abono: AbonoCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Abono extraordinario según la política `politica_abonos` del préstamo:
+    exige estar habilitado, respeta mínimo/máximo y amortiza las cuotas
+    pendientes desde la última hacia atrás (reduce el plazo).
+    """
+    usuario_id = _obtener_usuario_id(current_user, db)
+    return registrar_abono(db, abono, usuario_id=usuario_id, ip_address=_ip(request))
 
 
 @router.get("/{pago_id}", response_model=PagoOut)

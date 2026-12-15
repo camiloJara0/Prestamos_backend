@@ -20,6 +20,15 @@ class PagoCreate(BaseModel):
     aplicar_prioridad: bool = False
 
 
+class AbonoCreate(BaseModel):
+    """Abono extraordinario (Etapa 3): efecto según la política del préstamo."""
+    prestamo_id: int
+    valor: float
+    tipo_pago_id: Optional[int] = None
+    fecha_pago: Optional[datetime] = None
+    observaciones: Optional[str] = None
+
+
 class PagoDevolucionCreate(BaseModel):
     motivo_devolucion: str = Field(
         ..., 

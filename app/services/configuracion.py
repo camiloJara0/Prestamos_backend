@@ -162,11 +162,30 @@ def actualizar_configuracion(db: Session, clave: str, datos: ConfiguracionUpdate
 
     nuevo_valor = _validar_valor(global_fila.tipo_valor, datos.valor)
 
-    # Política de pago de intereses: JSON estricto con valores permitidos.
-    if clave == "politica_pago_interes":
-        from app.services.politica_pago import validar_politica_json
+    # Claves de política (politica_*): JSON estricto validado por dominio
+    # (pagos, abonos, capitalización, renovación...). T4.3.
+    es_politica = clave.startswith("politica_")
+    if es_politica:
+        from app.services import politicas
 
-        nuevo_valor = validar_politica_json(nuevo_valor)
+        dominio = next(
+            (d for d, cfg in politicas.DOMINIOS.items() if cfg["clave"] == clave), None
+        )
+        if dominio is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Clave de política desconocida: '{clave}'. Dominios: "
+                + ", ".join(cfg["clave"] for cfg in politicas.DOMINIOS.values()),
+            )
+        nuevo_valor = politicas.validar_config_json(dominio, nuevo_valor)
+    elif clave == "mora_escalonas":
+        nuevo_valor = _validar_mora_escalonas(nuevo_valor)
+    elif clave == "redondeo_financiero":
+        nuevo_valor = _validar_redondeo_financiero(nuevo_valor)
+    elif clave == "recordatorio_etapas":
+        nuevo_valor = _validar_recordatorio_etapas(nuevo_valor)
+
+    valor_anterior = global_fila.valor
 
     uid = _uid_override()
     if uid is None:
@@ -176,28 +195,56 @@ def actualizar_configuracion(db: Session, clave: str, datos: ConfiguracionUpdate
         db.commit()
         db.refresh(global_fila)
         global_fila.origen = "global"
-        return global_fila
-
-    propio = override_parametro(db, clave)
-    if propio is not None:
-        propio.valor = nuevo_valor
-        if datos.descripcion:
-            propio.descripcion = datos.descripcion
-        registro = propio
     else:
-        registro = ConfiguracionUsuario(
-            usuario_id=uid,
+        propio = override_parametro(db, clave)
+        if propio is not None:
+            propio.valor = nuevo_valor
+            if datos.descripcion:
+                propio.descripcion = datos.descripcion
+            registro = propio
+        else:
+            registro = ConfiguracionUsuario(
+                usuario_id=uid,
+                clave=clave,
+                valor=nuevo_valor,
+                descripcion=datos.descripcion or global_fila.descripcion,
+                tipo_valor=global_fila.tipo_valor,
+                activo=True,
+            )
+            db.add(registro)
+        db.commit()
+        db.refresh(registro)
+        registro.origen = "usuario"
+
+    # Historial de políticas (T2.3): todo cambio de una clave `politica_*`
+    # queda registrado con su justificación. Los préstamos existentes no
+    # cambian (conservan su snapshot congelado al desembolso).
+    if es_politica:
+        from app.models.models import PoliticaHistorial
+
+        db.add(PoliticaHistorial(
             clave=clave,
-            valor=nuevo_valor,
-            descripcion=datos.descripcion or global_fila.descripcion,
-            tipo_valor=global_fila.tipo_valor,
-            activo=True,
+            valor_anterior=valor_anterior,
+            valor_nuevo=nuevo_valor,
+            usuario_id=uid,
+            justificacion=datos.justificacion,
+        ))
+        db.commit()
+
+        from app.services.auditoria import registrar_auditoria
+
+        registrar_auditoria(
+            db,
+            usuario_id=uid,
+            tabla_afectada="configuracion_sistema",
+            tipo_operacion="UPDATE",
+            registro_id=global_fila.id,
+            valores_anteriores={"valor": valor_anterior},
+            valores_nuevos={"valor": nuevo_valor, "justificacion": datos.justificacion},
+            descripcion=f"Cambio de política {clave}",
         )
-        db.add(registro)
-    db.commit()
-    db.refresh(registro)
-    registro.origen = "usuario"
-    return registro
+
+    return global_fila if uid is None else registro
 
 
 def obtener_nombre_empresa(db: Session) -> str:
@@ -227,6 +274,94 @@ def obtener_telefono_empresa(db: Session) -> str:
     except Exception:  # noqa: BLE001
         pass
     return (os.getenv("EMPRESA_TELEFONO") or "").strip()
+
+
+def _validar_mora_escalonas(valor: str) -> str:
+    """Tramos de mora escalonada: lista JSON [{dias_desde, tasa}] (T3.4)."""
+    import json
+
+    try:
+        datos = json.loads(valor)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="mora_escalonas debe ser una lista JSON.")
+    if not isinstance(datos, list):
+        raise HTTPException(status_code=422, detail="mora_escalonas debe ser una lista JSON.")
+    for tramo in datos:
+        if not isinstance(tramo, dict) or "dias_desde" not in tramo or "tasa" not in tramo:
+            raise HTTPException(
+                status_code=422,
+                detail="Cada tramo de mora debe tener 'dias_desde' y 'tasa'.",
+            )
+        try:
+            if int(tramo["dias_desde"]) < 1 or float(tramo["tasa"]) < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=422,
+                detail="dias_desde debe ser entero >= 1 y tasa numérica >= 0.",
+            )
+    return valor
+
+
+def _validar_redondeo_financiero(valor: str) -> str:
+    """Unidad y modo del redondeo financiero (T3.5): {"unidad": 100, "modo": "medio_arriba"}."""
+    import json
+
+    try:
+        datos = json.loads(valor)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="redondeo_financiero debe ser un JSON válido.")
+    if not isinstance(datos, dict):
+        raise HTTPException(status_code=422, detail="redondeo_financiero debe ser un objeto JSON.")
+    try:
+        unidad = int(datos.get("unidad") or 1)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="'unidad' debe ser un entero >= 1.")
+    if unidad < 1:
+        raise HTTPException(status_code=422, detail="'unidad' debe ser un entero >= 1.")
+    if datos.get("modo", "medio_arriba") not in ("medio_arriba", "bancario"):
+        raise HTTPException(status_code=422, detail="'modo' debe ser 'medio_arriba' o 'bancario'.")
+    return valor
+
+
+def _validar_recordatorio_etapas(valor: str) -> str:
+    """Etapas de recordatorio (T6.1): lista JSON [{dias, canales}].
+
+    dias: negativo = antes del vencimiento, 0 = el día, positivo = después.
+    canales: subconjunto de whatsapp|push|email (default: los tres).
+    """
+    import json
+
+    try:
+        datos = json.loads(valor)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="recordatorio_etapas debe ser una lista JSON.")
+    if not isinstance(datos, list) or not datos:
+        raise HTTPException(
+            status_code=422,
+            detail="recordatorio_etapas debe ser una lista con al menos una etapa.",
+        )
+    if len(datos) > 10:
+        raise HTTPException(status_code=422, detail="Máximo 10 etapas de recordatorio.")
+    for etapa in datos:
+        if not isinstance(etapa, dict) or "dias" not in etapa:
+            raise HTTPException(
+                status_code=422,
+                detail="Cada etapa necesita 'dias' y opcionalmente 'canales'.",
+            )
+        try:
+            int(etapa["dias"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="'dias' debe ser un entero.")
+        canales = etapa.get("canales") or ["whatsapp", "push", "email"]
+        if not isinstance(canales, list) or any(
+            c not in ("whatsapp", "push", "email") for c in canales
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Canales válidos: whatsapp, push, email.",
+            )
+    return valor
 
 
 def _validar_valor(tipo_valor: str, valor: str) -> str:

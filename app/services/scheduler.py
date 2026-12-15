@@ -8,17 +8,60 @@ from app.services.push import enviar_notificacion_push
 scheduler = BackgroundScheduler()
 
 
+def _etapas_recordatorio(db) -> list[dict]:
+    """Etapas configurables de recordatorios (T6.1, NR12).
+
+    Clave `recordatorio_etapas` JSON: [{"dias": -5, "canales":
+    ["whatsapp", "push", "email"]}, ...]. Negativo = días ANTES del
+    vencimiento, 0 = el día del vencimiento, positivo = días DESPUÉS
+    (cuota vencida). Sin configuración: comportamiento histórico
+    (−3/−1/0 con todos los canales).
+    """
+    import json
+    from app.services.configuracion import resolver_parametro
+
+    etapas = []
+    try:
+        valor, _origen = resolver_parametro(db, "recordatorio_etapas", None)
+        if valor:
+            datos = json.loads(valor)
+            if isinstance(datos, list):
+                for e in datos:
+                    if isinstance(e, dict) and "dias" in e:
+                        canales = [
+                            c for c in (e.get("canales") or ["whatsapp", "push", "email"])
+                            if c in ("whatsapp", "push", "email")
+                        ]
+                        etapas.append({"dias": int(e.get("dias", 0)), "canales": canales})
+    except (TypeError, ValueError):
+        etapas = []
+    if not etapas:
+        etapas = [
+            {"dias": -3, "canales": ["whatsapp", "push", "email"]},
+            {"dias": -1, "canales": ["whatsapp", "push", "email"]},
+            {"dias": 0, "canales": ["whatsapp", "push", "email"]},
+        ]
+    return etapas
+
+
+def _texto_etapa(dias: int) -> str:
+    if dias == 0:
+        return "hoy"
+    if dias == 1:
+        return "mañana"
+    if dias > 1:
+        return f"en {dias} días"
+    return f"{-dias} día(s) de atraso"
+
+
 def enviar_recordatorios_vencimiento(db):
     """
-    Busca cuotas que vencen en 3 días y en 1 día, y envía notificaciones push
-    a los administradores (o usuarios registrados del sistema).
+    Recordatorios de vencimiento por etapas configurables (T6.1): cada etapa
+    define días relativos al vencimiento y canales (whatsapp al cliente,
+    push/email a los administradores). Reusa el dedupe diario por canal.
     """
     hoy = date.today()
-    rangos = [
-        (hoy + timedelta(days=3), "en 3 días"),
-        (hoy + timedelta(days=1), "mañana"),
-    ]
-    rangos.append((hoy, "hoy"))  # el mismo día del vencimiento
+    etapas = _etapas_recordatorio(db)
 
     # Obtener usuarios admins para enviarles las alertas de vencimientos
     admins = db.query(Usuario).filter(Usuario.rol == "admin", Usuario.estado == "activo").all()
@@ -27,11 +70,18 @@ def enviar_recordatorios_vencimiento(db):
 
     total_enviados = 0
 
-    for fecha_target, texto_tiempo in rangos:
+    for etapa in etapas:
+        dias = etapa["dias"]
+        canales = etapa["canales"]
+        fecha_target = hoy + timedelta(days=dias)
+        texto_tiempo = _texto_etapa(dias)
+
+        # Antes del vencimiento la cuota sigue pendiente; después ya venció.
+        estados = ("vencido", "parcial", "prorrogada") if dias < 0 else ("pendiente", "prorrogada")
         cuotas = (
             db.query(PrestamoCuota)
             .filter(
-                PrestamoCuota.estado.in_(("pendiente", "prorrogada")),
+                PrestamoCuota.estado.in_(estados),
                 PrestamoCuota.fecha_vencimiento == fecha_target,
             )
             .all()
@@ -44,20 +94,25 @@ def enviar_recordatorios_vencimiento(db):
             nombre_cliente = cliente.nombre if cliente else "Cliente"
             mensaje = f"La cuota #{cuota.numero_cuota} de {nombre_cliente} por ${cuota.valor_cuota:,.0f} vence {texto_tiempo}."
 
-            # Notificar a los administradores
-            for admin in admins:
-                res = enviar_notificacion_push(
-                    db=db,
-                    usuario_id=admin.id,
-                    titulo="Recordatorio de Vencimiento",
-                    mensaje=mensaje,
-                    url=f"/prestamos/{cuota.prestamo_id}" if prestamo else "/",
-                )
-                total_enviados += res.get("enviados", 0)
-                _correo_recordatorio(db, admin, cuota, prestamo, cliente, texto_tiempo)
+            # Push a administradores (si la etapa lo incluye)
+            if "push" in canales:
+                for admin in admins:
+                    res = enviar_notificacion_push(
+                        db=db,
+                        usuario_id=admin.id,
+                        titulo="Recordatorio de Vencimiento",
+                        mensaje=mensaje,
+                        url=f"/prestamos/{cuota.prestamo_id}" if prestamo else "/",
+                    )
+                    total_enviados += res.get("enviados", 0)
+
+            # Correo a administradores (si la etapa lo incluye)
+            if "email" in canales:
+                for admin in admins:
+                    _correo_recordatorio(db, admin, cuota, prestamo, cliente, texto_tiempo)
 
             # Canal principal: aviso por WhatsApp al cliente registrado
-            if cliente and cliente.telefono:
+            if "whatsapp" in canales and cliente and cliente.telefono:
                 _whatsapp_recordatorio(db, cliente, cuota, texto_tiempo,
                                        clave="recordatorio_vencimiento")
 
@@ -169,12 +224,23 @@ def ejecutar_tareas_diarias() -> str:
         # 1. Procesar Moras
         moras = procesar_moras(db)
 
-        # 2. Enviar Recordatorios Web Push
+        # 2. Enviar Recordatorios por etapas configurables (T6.1)
         notif_enviadas = enviar_recordatorios_vencimiento(db)
+
+        # 3. Check automático de acuerdos de pago (T6.3)
+        try:
+            from app.services.acuerdos import procesar_acuerdos_vencidos
+
+            acuerdos_resumen = procesar_acuerdos_vencidos(db)
+        except Exception as exc:  # noqa: BLE001 - nunca rompe la tarea diaria
+            acuerdos_resumen = {"cumplidos": 0, "vencidos": 0}
+            print(f"[SCHEDULER] Error en check de acuerdos: {exc}")
 
         resumen = (
             f"{len(moras)} moras procesadas, "
-            f"{notif_enviadas} notificaciones push enviadas."
+            f"{notif_enviadas} notificaciones enviadas, "
+            f"acuerdos: {acuerdos_resumen.get('cumplidos', 0)} cumplidos / "
+            f"{acuerdos_resumen.get('vencidos', 0)} vencidos."
         )
         print(f"[{datetime.now()}] Scheduler ejecutado: {resumen}")
         return resumen

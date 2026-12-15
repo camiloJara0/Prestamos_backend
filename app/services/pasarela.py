@@ -114,8 +114,13 @@ def confirmar_transaccion(
 
     Solo una confirmación exitosa registra el pago y descuenta saldo.
     """
+    # Bloqueo pesimista: dos confirmaciones concurrentes no pueden pasar a
+    # la vez por el filtro de estado (idempotencia del flujo de la pasarela).
     transaccion = (
-        db.query(TransaccionPasarela).filter(TransaccionPasarela.id == transaccion_id).first()
+        db.query(TransaccionPasarela)
+        .filter(TransaccionPasarela.id == transaccion_id)
+        .with_for_update()
+        .first()
     )
     if not transaccion:
         raise HTTPException(status_code=404, detail="Transacción no encontrada")

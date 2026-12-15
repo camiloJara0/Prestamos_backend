@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 from app.models.models import (
     Pago, PrestamoCuota, Prestamo, MovimientoCapital, TipoPago, Capital, Cliente,
-    HistorialPoliticaPago,
+    HistorialPoliticaPago, PagoAplicacion,
 )
 from app.schemas.pago import PagoCreate, PagoDevolucionCreate, PagoOut
 from app.core.context import aplicar_filtro_usuario, usuario_actual_id
@@ -21,13 +21,20 @@ def _generar_referencia_recibo() -> str:
 
 
 def _validar_pago(db: Session, pago: PagoCreate):
-    cuota = db.query(PrestamoCuota).filter(PrestamoCuota.id == pago.cuota_id).first()
+    # Bloqueo pesimista: evita que dos pagos simultáneos sobre la misma
+    # cuota/préstamo lean el mismo total_abonado (doble estado 'pagado').
+    cuota = db.query(PrestamoCuota).filter(PrestamoCuota.id == pago.cuota_id).with_for_update().first()
     if not cuota:
         raise HTTPException(status_code=404, detail="Cuota no encontrada")
     if es_saldada(cuota.estado):
         raise HTTPException(status_code=400, detail="La cuota ya ha sido completamente pagada")
 
-    prestamo = aplicar_filtro_usuario(db.query(Prestamo), Prestamo).filter(Prestamo.id == pago.prestamo_id).first()
+    prestamo = (
+        aplicar_filtro_usuario(db.query(Prestamo), Prestamo)
+        .with_for_update()
+        .filter(Prestamo.id == pago.prestamo_id)
+        .first()
+    )
     if not prestamo:
         raise HTTPException(status_code=404, detail="Préstamo no encontrado")
     if cuota.prestamo_id != prestamo.id:
@@ -53,7 +60,26 @@ def _validar_pago(db: Session, pago: PagoCreate):
 
 
 def _abonos_cuota(db: Session, cuota_id: int) -> dict:
-    """Suma de pagos no devueltos aplicados a una cuota (capital/interés/mora)."""
+    """Suma de pagos no devueltos aplicados a una cuota (capital/interés/mora).
+
+    Fuente: pivote `pagos_aplicaciones` (Etapa 3) — cubre pagos multi-cuota
+    (FIFO/abonos) cuyo desglose por cuota NO coincide con el Pago global.
+    Fallback al Pago directo si la aplicación aún no existe (retrofill).
+    """
+    apps = (
+        db.query(PagoAplicacion)
+        .join(Pago, Pago.id == PagoAplicacion.pago_id)
+        .filter(PagoAplicacion.cuota_id == cuota_id, Pago.estado_pago != "devuelto")
+        .all()
+    )
+    if apps:
+        return {
+            "capital": round(sum(a.capital or 0.0 for a in apps), 2),
+            "interes": round(sum(a.interes or 0.0 for a in apps), 2),
+            "mora": round(sum(a.mora or 0.0 for a in apps), 2),
+            "total": round(sum(a.valor or 0.0 for a in apps), 2),
+            "cantidad": len({a.pago_id for a in apps}),
+        }
     pagos = (
         db.query(Pago)
         .filter(Pago.cuota_id == cuota_id, Pago.estado_pago != "devuelto")
@@ -158,6 +184,187 @@ def resumen_deuda_prestamo(db: Session, prestamo) -> dict:
     }
 
 
+def calcular_exceso(valor_pagado: float, total_a_pagar: float) -> float:
+    """Exceso de un pago sobre la deuda exigible de la cuota (0 si no excede).
+
+    Función pura (testeable): tolerancia de 1 centavo.
+    """
+    from app.utils.dinero import a_float, exceso
+
+    return a_float(exceso(valor_pagado, total_a_pagar))
+
+
+def reparto_fifo(totales: list[float], valor: float) -> list[float]:
+    """Reparto secuencial FIFO puro (T3.2): la cuota más antigua primero.
+
+    Cada cuota recibe hasta su total exigible; el resto pasa a la siguiente.
+    Función pura (testeable). La lista devuelta tiene la misma longitud que
+    `totales` y su suma es ≤ valor.
+    """
+    from app.utils.dinero import a_decimal, a_float
+
+    resto = a_decimal(valor)
+    salida = []
+    for t in totales:
+        if resto <= a_decimal(0):
+            salida.append(0.0)
+            continue
+        monto = a_decimal(t)
+        tomar = monto if monto < resto else resto
+        salida.append(a_float(tomar))
+        resto = resto - tomar
+    return salida
+
+
+def _registrar_pago_fifo(
+    db: Session,
+    cuota_principal: PrestamoCuota,
+    prestamo: Prestamo,
+    pago: PagoCreate,
+    politica: dict,
+    usuario_id: int,
+    ip_address: str | None = None,
+):
+    """Pago que derrama sobre varias cuotas (T3.2, politica.multi_cuota=fifo).
+
+    El exceso de la cuota principal se aplica a las cuotas pendientes
+    siguientes en orden (FIFO), con desglose propio por cuota según la
+    prioridad configurada. Rechaza (400) si excede la deuda TOTAL del
+    préstamo. Pivote `pagos_aplicaciones` con una fila por cuota.
+    """
+    from app.services.estados_cuota import ESTADOS_PENDIENTES
+    from app.services.politica_pago import asignar_desglose
+    from app.utils.dinero import a_decimal, a_float
+
+    pendientes = (
+        db.query(PrestamoCuota)
+        .filter(
+            PrestamoCuota.prestamo_id == prestamo.id,
+            PrestamoCuota.estado.in_(ESTADOS_PENDIENTES),
+        )
+        .order_by(PrestamoCuota.numero_cuota.asc())
+        .all()
+    )
+    pendientes = [cuota_principal] + [c for c in pendientes if c.id != cuota_principal.id]
+
+    resumenes = {c.id: resumen_deuda_cuota(db, c) for c in pendientes}
+    totales = [resumenes[c.id]["total_a_pagar"] for c in pendientes]
+    montos = reparto_fifo(totales, pago.valor_pagado)
+
+    # Sobrante sobre la deuda TOTAL del préstamo: rechazar (Etapa 1).
+    sobrante = calcular_exceso(pago.valor_pagado, round(sum(totales), 2))
+    if sobrante > 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "El pago excede la deuda total del préstamo "
+                f"(${sum(totales):,.2f}). Sobrante: ${sobrante:,.2f}."
+            ),
+        )
+
+    aplicaciones = []
+    desglose_total = {"capital_pagado": 0.0, "interes_pagado": 0.0, "mora_pagada": 0.0}
+    for c, valor_aplicado in zip(pendientes, montos):
+        if valor_aplicado <= 0.01:
+            continue
+        desglose = asignar_desglose(resumenes[c.id], valor_aplicado, politica)
+        aplicaciones.append((c, valor_aplicado, desglose))
+        for k in desglose_total:
+            desglose_total[k] = round(desglose_total[k] + desglose[k], 2)
+        abonos_c = _abonos_cuota(db, c.id)
+        nuevo_total = round((abonos_c["total"] or 0.0) + valor_aplicado, 2)
+        c.estado = "pagado" if nuevo_total >= (c.valor_cuota or 0.0) - 0.01 else "parcial"
+
+    fecha_pago_val = pago.fecha_pago or datetime.now(timezone.utc)
+    referencia_recibo = _generar_referencia_recibo()
+    dueño = prestamo.usuario_id if prestamo.usuario_id is not None else usuario_actual_id.get()
+
+    db_pago = Pago(
+        prestamo_id=pago.prestamo_id,
+        cliente_id=pago.cliente_id,
+        cuota_id=pago.cuota_id,
+        tipo_pago_id=pago.tipo_pago_id,
+        fecha_pago=fecha_pago_val,
+        valor_pagado=pago.valor_pagado,
+        capital_pagado=desglose_total["capital_pagado"],
+        interes_pagado=desglose_total["interes_pagado"],
+        mora_pagada=desglose_total["mora_pagada"],
+        observaciones=pago.observaciones,
+        referencia_recibo=referencia_recibo,
+        estado_pago="confirmado",
+        usuario_id=dueño,
+    )
+    saldo_antes = prestamo.saldo_pendiente
+    db.add(db_pago)
+    db.flush()
+
+    for c, valor_aplicado, desglose in aplicaciones:
+        db.add(PagoAplicacion(
+            pago_id=db_pago.id,
+            cuota_id=c.id,
+            valor=valor_aplicado,
+            capital=desglose["capital_pagado"],
+            interes=desglose["interes_pagado"],
+            mora=desglose["mora_pagada"],
+        ))
+
+    reduccion = a_decimal(desglose_total["capital_pagado"]) + a_decimal(desglose_total["interes_pagado"])
+    nuevo_saldo_d = a_decimal(prestamo.saldo_pendiente) - reduccion
+    if nuevo_saldo_d < a_decimal(0):
+        nuevo_saldo_d = a_decimal(0)
+    prestamo.saldo_pendiente = a_float(nuevo_saldo_d)
+    db_pago.saldo_despues = prestamo.saldo_pendiente
+    if prestamo.saldo_pendiente <= 0:
+        prestamo.estado = "pagado"
+
+    capital_obj = db.query(Capital).filter(Capital.usuario_id == dueño).first()
+    if capital_obj:
+        capital_obj.monto_total += desglose_total["capital_pagado"]
+
+    db.add(MovimientoCapital(
+        prestamo_id=pago.prestamo_id,
+        tipo_movimiento="pago_recibido",
+        descripcion=(
+            f"Pago multi-cuota (Recibo: {referencia_recibo}) - "
+            f"Préstamo #{prestamo.id} ({len(aplicaciones)} cuota(s))"
+        ),
+        valor=desglose_total["capital_pagado"],
+        fecha=fecha_pago_val,
+        usuario_id=dueño,
+    ))
+    db.commit()
+    db.refresh(db_pago)
+
+    from app.services.auditoria import registrar_auditoria
+
+    registrar_auditoria(
+        db,
+        usuario_id=usuario_id,
+        tabla_afectada="pagos",
+        tipo_operacion="CREATE",
+        registro_id=db_pago.id,
+        valores_nuevos={
+            "cuota_id": db_pago.cuota_id,
+            "referencia_recibo": db_pago.referencia_recibo,
+            "monto_pagado": db_pago.valor_pagado,
+            "capital_pagado": db_pago.capital_pagado,
+            "interes_pagado": db_pago.interes_pagado,
+            "mora_pagada": db_pago.mora_pagada,
+            "cuotas_afectadas": [
+                {"cuota_id": c.id, "numero": c.numero_cuota, "valor": v}
+                for c, v, _ in aplicaciones
+            ],
+            "fecha_pago": str(db_pago.fecha_pago),
+        },
+        descripcion=(
+            f"Pago multi-cuota desde cuota #{cuota_principal.numero_cuota} "
+            f"({len(aplicaciones)} cuotas, Recibo: {referencia_recibo})"
+        ),
+        ip_address=ip_address,
+    )
+    return db_pago
+
+
 def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: str | None = None):
     cuota, prestamo = _validar_pago(db, pago)
 
@@ -166,15 +373,37 @@ def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: s
     # Política efectiva del préstamo (snapshot al desembolso → configuración).
     politica = pp.resolver_politica_prestamo(db, prestamo)
 
+    # Deuda previa a ESTE pago (db_pago aún no está en la sesión). Se calcula
+    # una sola vez: alimenta el tope de pago, la detección de solo-interés y
+    # el recálculo por prioridad.
+    resumen = resumen_deuda_cuota(db, cuota)
+
     # Opt-in: el servidor recalcula el desglose según la prioridad configurada
     # (los flujos con desglose propio —importación, pasarela, conciliación—
     # no envían la bandera y conservan su reparto).
     if getattr(pago, "aplicar_prioridad", False):
-        resumen_prev = resumen_deuda_cuota(db, cuota)
-        sugerido = pp.asignar_desglose(resumen_prev, pago.valor_pagado, politica)
+        sugerido = pp.asignar_desglose(resumen, pago.valor_pagado, politica)
         pago.capital_pagado = sugerido["capital_pagado"]
         pago.interes_pagado = sugerido["interes_pagado"]
         pago.mora_pagada = sugerido["mora_pagada"]
+
+    # Tope de pago (Etapa 1): un pago no puede exceder la deuda exigible.
+    # El frontend ya lo evita con topePago(); el backend lo garantiza.
+    exceso = calcular_exceso(pago.valor_pagado, resumen["total_a_pagar"])
+    if exceso > 0.01:
+        # T3.2: con multi_cuota=fifo el exceso derrama a las cuotas siguientes.
+        if politica.get("multi_cuota", "manual") == "fifo":
+            return _registrar_pago_fifo(
+                db, cuota, prestamo, pago, politica, usuario_id, ip_address
+            )
+        if politica.get("sobrante", "rechazar") == "rechazar":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "El pago excede la deuda pendiente de la cuota "
+                    f"(${resumen['total_a_pagar']:,.2f}). Sobrante: ${exceso:,.2f}."
+                ),
+            )
 
     fecha_pago_val = pago.fecha_pago or datetime.now(timezone.utc)
     referencia_recibo = _generar_referencia_recibo()
@@ -214,9 +443,8 @@ def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: s
     else:
         cuota.estado = "parcial"
 
-    # Deuda previa a ESTE pago (db_pago aún no está en la sesión): detecta si
-    # el pago cubre únicamente el interés y aplica la política configurable.
-    resumen = resumen_deuda_cuota(db, cuota)
+    # Detección de pago solo-interés contra la deuda previa ya calculada y
+    # aplicación del comportamiento configurado (6 opciones).
     detalle_politica = None
     if pp.es_pago_solo_interes(pago, resumen):
         detalle_politica = pp.aplicar_politica(
@@ -227,9 +455,28 @@ def registrar_pago(db: Session, pago: PagoCreate, usuario_id: int, ip_address: s
     db.add(db_pago)
     db.flush()  # obtiene db_pago.id sin salir de la transacción
 
-    # Actualizar saldo del préstamo (capital + interés; protección para no bajar de 0)
-    nuevo_saldo = round(prestamo.saldo_pendiente - (pago.capital_pagado + pago.interes_pagado), 2)
-    prestamo.saldo_pendiente = max(0.0, nuevo_saldo)
+    # Pivote (T3.2): todo pago deja su desglose por cuota en pagos_aplicaciones.
+    db.add(PagoAplicacion(
+        pago_id=db_pago.id,
+        cuota_id=cuota.id,
+        valor=pago.valor_pagado,
+        capital=pago.capital_pagado,
+        interes=pago.interes_pagado,
+        mora=pago.mora_pagada,
+    ))
+
+    # Actualizar saldo del préstamo (capital + interés; protección para no bajar de 0).
+    # Cálculo en Decimal (T1.3): elimina el ruido de centavos de IEEE754.
+    from app.utils.dinero import a_decimal, a_float
+
+    nuevo_saldo_d = a_decimal(prestamo.saldo_pendiente) - (
+        a_decimal(pago.capital_pagado) + a_decimal(pago.interes_pagado)
+    )
+    if nuevo_saldo_d < a_decimal(0):
+        nuevo_saldo_d = a_decimal(0)
+    prestamo.saldo_pendiente = a_float(nuevo_saldo_d)
+    # Ledger: cada pago deja rastro del saldo resultante (trazabilidad de saldos).
+    db_pago.saldo_despues = prestamo.saldo_pendiente
     if prestamo.saldo_pendiente <= 0:
         prestamo.estado = "pagado"
 

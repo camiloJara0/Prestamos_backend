@@ -74,6 +74,13 @@ class TipoPrestamo(Base):
         default="por_pago",
         nullable=False,
     )
+    # Configuración de pago POR TIPO DE PRÉSTAMO (Etapa de corrección):
+    # `politica_pago` = comportamiento ante pago parcial de intereses
+    # (comportamiento, nueva_cuota_interes, extension_periodos);
+    # `configuracion_pago` = prioridad/base_mora/multi_cuota/sobrante.
+    # Cascada al desembolsar: override del usuario → TIPO → global → default.
+    politica_pago = Column(Text, nullable=True)
+    configuracion_pago = Column(Text, nullable=True)
     estado = Column(Enum("activo", "inactivo", name="estado_tipo_prestamo"), default="activo")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -99,11 +106,24 @@ class Prestamo(Base):
     valor_cuota = Column(Float)
     saldo_pendiente = Column(Float)
 
-    estado = Column(Enum("activo", "pagado", "perdido", "renovado", name="estado_prestamo"), default="activo")
+    estado = Column(
+        Enum(
+            "activo", "pagado", "perdido", "renovado", "refinanciado",
+            # Estados operativos de cartera (T5.2): no cambian saldos ni
+            # pagabilidad; castigado ≠ condonación (la deuda sigue viva).
+            "juridico", "en_cobranza", "demanda", "castigado",
+            name="estado_prestamo",
+        ),
+        default="activo",
+    )
     observaciones = Column(Text)
     # Política de pago parcial de intereses congelada al desembolso (JSON).
     # Si es NULL (préstamos antiguos) se resuelve la configuración vigente.
     politica_pago = Column(Text, nullable=True)
+    # Snapshot GENERAL de políticas al desembolso (T2.2): JSON por dominio
+    # {"pagos": {...}}. Convive con `politica_pago` (legacy) hasta migrar
+    # toda la lectura al nuevo campo; el snapshot manda sobre la config.
+    politica_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -218,6 +238,11 @@ class Pago(Base):
     fecha_devolucion = Column(DateTime, nullable=True)
     motivo_devolucion = Column(Text, nullable=True)
 
+    # Ledger (Etapa 1, T1.6): saldo del préstamo tras este pago, para
+    # reconstruir y auditar la trayectoria del saldo. La micro-migración
+    # añade la columna automáticamente a tablas existentes.
+    saldo_despues = Column(Float, nullable=True)
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -225,6 +250,25 @@ class Pago(Base):
     cliente = relationship("Cliente", back_populates="pagos")
     cuota = relationship("PrestamoCuota", back_populates="pagos")
     tipo_pago = relationship("TipoPago", back_populates="pagos")
+
+
+class PagoAplicacion(Base):
+    """Pivote pago↔cuota (T3.2): desglose de un pago aplicado a una cuota.
+
+    Un pago convencional genera UNA aplicación; un pago multi-cuota (FIFO)
+    o un abono extraordinario generan varias. Todo saldo queda explicable
+    por aplicaciones, y el retrofill en init_db llena la historia previa.
+    """
+    __tablename__ = "pagos_aplicaciones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    pago_id = Column(Integer, ForeignKey("pagos.id"), index=True)
+    cuota_id = Column(Integer, ForeignKey("prestamo_cuotas.id"), index=True)
+    valor = Column(Float)
+    capital = Column(Float)
+    interes = Column(Float)
+    mora = Column(Float)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
     @property
     def referencia_pago(self) -> Optional[str]:
@@ -282,6 +326,95 @@ class HistorialPoliticaPago(Base):
 
     pago = relationship("Pago")
     prestamo = relationship("Prestamo")
+
+
+class PoliticaHistorial(Base):
+    """Historial inmutable de cambios en políticas financieras (T2.3).
+
+    Cada actualización de una clave `politica_*` guarda el valor anterior,
+    el nuevo, quién cambió y su justificación. Los préstamos NO cambian:
+    conservan el snapshot congelado al desembolso (compatibilidad histórica).
+    """
+    __tablename__ = "politicas_historial"
+
+    id = Column(Integer, primary_key=True, index=True)
+    clave = Column(String(100), index=True)
+    valor_anterior = Column(Text, nullable=True)
+    valor_nuevo = Column(Text, nullable=True)
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    justificacion = Column(Text, nullable=True)
+    fecha = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PrestamosRefinanciacion(Base):
+    """Refinanciación consolidada (T4.2): N orígenes → un nuevo préstamo.
+
+    Cada origen registra qué se incluyó (capital, interés vencido, mora)
+    para trazabilidad exacta del saldo del nuevo préstamo. Las cuotas
+    pendientes de los orígenes quedan `refinanciada` (absorbidas, no
+    pagables) y el préstamo origen pasa a estado `refinanciado`.
+    """
+    __tablename__ = "prestamos_refinanciaciones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), index=True, nullable=True)
+    prestamo_nuevo_id = Column(Integer, ForeignKey("prestamos.id"), index=True)
+    prestamo_origen_id = Column(Integer, ForeignKey("prestamos.id"), index=True)
+    fecha = Column(Date)
+    capital = Column(Float)
+    interes_vencido = Column(Float)
+    mora = Column(Float)
+    motivo = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AcuerdoPago(Base):
+    """Acuerdo/promesa de pago (T4.3): compromiso del cliente con fecha.
+
+    Estados: pendiente → cumplido (si hay pago >= monto antes de la fecha)
+    o vencido. Se marca manualmente (check del cron deferido a Etapa 6).
+    """
+    __tablename__ = "acuerdos_pago"
+
+    id = Column(Integer, primary_key=True, index=True)
+    prestamo_id = Column(Integer, ForeignKey("prestamos.id"), index=True)
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    fecha_compromiso = Column(Date)
+    monto = Column(Float)
+    estado = Column(
+        Enum("pendiente", "cumplido", "vencido", name="estado_acuerdo"),
+        default="pendiente",
+    )
+    observaciones = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Garantia(Base):
+    """Garantía de un préstamo (Etapa 5, T5.1 / NR10).
+
+    Tipos: sin_garantia, prenda, vehiculo, hipoteca, codeudor, fiador, otra.
+    El codeudor/fiador se vincula a otro cliente existente
+    (`codeudor_cliente_id`). Estados: ACTIVA → LIBERADA | EJECUTADA.
+    Los documentos se registran como lista JSON de nombres/rutas.
+    """
+    __tablename__ = "garantias"
+
+    id = Column(Integer, primary_key=True, index=True)
+    prestamo_id = Column(Integer, ForeignKey("prestamos.id"), index=True)
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    tipo = Column(String(20))
+    valor = Column(Float, default=0.0)
+    estado = Column(
+        Enum("activa", "liberada", "ejecutada", name="estado_garantia"),
+        default="activa",
+    )
+    descripcion = Column(Text, nullable=True)
+    codeudor_cliente_id = Column(Integer, ForeignKey("clientes.id"), nullable=True)
+    documentos = Column(Text, nullable=True)  # JSON: [{"nombre", "ruta"}]
+    fecha_registro = Column(Date)
+    fecha_liberacion = Column(Date, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class PrestamoRenovacion(Base):

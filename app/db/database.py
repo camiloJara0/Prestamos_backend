@@ -22,7 +22,16 @@ if DATABASE_URL.startswith("postgres://"):
         1
     )
 
-engine = create_engine(DATABASE_URL, echo=True, **engine_kwargs)
+engine = create_engine(
+    DATABASE_URL,
+    echo=True,
+    # Errores de auditoría: 'Lost connection to MySQL server during query'
+    # con conexiones ociosas (errores_app #18). pre_ping valida la conexión
+    # antes de usarla y recicla las que superan la hora de vida.
+    pool_pre_ping=True,
+    pool_recycle=3600,
+    **engine_kwargs,
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def _apply_simple_migrations():
@@ -182,6 +191,54 @@ _INDICES_BACKOFFICE = (
 )
 
 
+def _indices_unicos(tabla: str):
+    """Lista [(nombre, {columnas})] de los índices/constraints UNIQUE de una tabla.
+
+    Multi-dialecto: SQLite usa PRAGMA index_list/index_info; PostgreSQL usa los
+    catálogos pg_index/pg_class (cubre índices standalone y los que respaldan
+    constraints UNIQUE de tabla). Otros dialectos devuelven [].
+    """
+    dialecto = engine.dialect.name
+    resultado: list[tuple[str, set]] = []
+    if dialecto == "sqlite":
+        with engine.connect() as conn:
+            for fila in conn.execute(text(f"PRAGMA index_list('{tabla}')")).fetchall():
+                nombre_idx, es_unique, origen = fila[1], fila[2], fila[3]
+                if not es_unique or origen not in ("u", "pk"):
+                    continue
+                cols = {
+                    c[2]
+                    for c in conn.execute(text(f"PRAGMA index_info('{nombre_idx}')")).fetchall()
+                }
+                resultado.append((nombre_idx, cols))
+    elif dialecto == "postgresql":
+        with engine.connect() as conn:
+            filas = conn.execute(text(
+                "SELECT i.relname AS nombre, ix.indisunique, "
+                "array_agg(a.attname ORDER BY k.ord) AS columnas "
+                "FROM pg_index ix "
+                "JOIN pg_class t ON t.oid = ix.indrelid "
+                "JOIN pg_class i ON i.oid = ix.indexrelid "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "CROSS JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) "
+                "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum "
+                "WHERE t.relname = :tabla AND n.nspname = current_schema() "
+                "GROUP BY i.relname, ix.indisunique"
+            ), {"tabla": tabla}).fetchall()
+            for nombre, es_unique, columnas in filas:
+                if es_unique:
+                    resultado.append((nombre, set(columnas)))
+    return resultado
+
+
+def _descartar_unico_pg(conn, tabla: str, nombre_idx: str):
+    """Elimina un UNIQUE en PostgreSQL sea constraint o índice standalone."""
+    conn.execute(text(
+        f'ALTER TABLE {tabla} DROP CONSTRAINT IF EXISTS "{nombre_idx}"'
+    ))
+    conn.execute(text(f'DROP INDEX IF EXISTS "{nombre_idx}"'))
+
+
 def _asegurar_unicidad_cedula():
     """La cédula del cliente deja de ser única GLOBAL: pasa a ser única
     dentro del portafolio de cada prestamista (el servicio valida por
@@ -213,19 +270,25 @@ def _asegurar_unicidad_cedula():
         print("Migración: cédula de clientes ya no es única global (MySQL)")
         return
 
-    tiene_global = False
-    with engine.begin() as conn:
-        for fila in conn.execute(text("PRAGMA index_list('clientes')")).fetchall():
-            nombre_idx, es_unique, origen = fila[1], fila[2], fila[3]
-            if not es_unique or origen not in ("u", "pk"):
-                continue
-            cols = {
-                c[2]
-                for c in conn.execute(text(f"PRAGMA index_info('{nombre_idx}')")).fetchall()
-            }
-            if cols == {"cedula"}:
-                tiene_global = True
-                break
+    dialecto = engine.dialect.name
+
+    if dialecto == "postgresql":
+        unicos = [n for n, cols in _indices_unicos("clientes") if cols == {"cedula"}]
+        if not unicos:
+            return
+        with engine.begin() as conn:
+            for n in unicos:
+                _descartar_unico_pg(conn, "clientes", n)
+            conn.execute(text("CREATE INDEX ix_clientes_cedula ON clientes (cedula)"))
+        print("Migración: cédula de clientes ya no es única global (PostgreSQL)")
+        return
+
+    if dialecto != "sqlite":
+        return
+
+    tiene_global = any(
+        cols == {"cedula"} for _, cols in _indices_unicos("clientes")
+    )
     if not tiene_global:
         return
 
@@ -312,20 +375,27 @@ def _asegurar_uniqueness_plantillas():
         print("Migración: unicidad de plantillas ahora es por usuario (MySQL)")
         return
 
-    # SQLite: detectar UNIQUE(clave) heredado (incluye sqlite_autoindex).
-    tiene_global = False
-    with engine.begin() as conn:
-        for fila in conn.execute(text("PRAGMA index_list('plantillas_mensaje')")).fetchall():
-            nombre_idx, es_unique, origen = fila[1], fila[2], fila[3]
-            if not es_unique or origen not in ("u", "pk"):
-                continue
-            cols = {
-                c[2]
-                for c in conn.execute(text(f"PRAGMA index_info('{nombre_idx}')")).fetchall()
-            }
-            if cols == {"clave"}:
-                tiene_global = True
-                break
+    # PostgreSQL: detectar UNIQUE(clave) global heredado.
+    if dialecto == "postgresql":
+        unicos = [n for n, cols in _indices_unicos("plantillas_mensaje") if cols == {"clave"}]
+        if not unicos:
+            return
+        with engine.begin() as conn:
+            for n in unicos:
+                _descartar_unico_pg(conn, "plantillas_mensaje", n)
+            conn.execute(text(
+                "ALTER TABLE plantillas_mensaje "
+                "ADD CONSTRAINT uq_plantillas_usuario_clave UNIQUE (usuario_id, clave, canal)"
+            ))
+        print("Migración: unicidad de plantillas ahora es por usuario (PostgreSQL)")
+        return
+
+    if dialecto != "sqlite":
+        return
+
+    tiene_global = any(
+        cols == {"clave"} for _, cols in _indices_unicos("plantillas_mensaje")
+    )
     if not tiene_global:
         return
 
@@ -407,6 +477,27 @@ def _asegurar_estados_envio():
                 print("Migración: estado de envios_mensaje ahora VARCHAR (MySQL)")
         return
 
+    dialecto = engine.dialect.name
+
+    if dialecto == "postgresql":
+        with engine.begin() as conn:
+            filas = conn.execute(text(
+                "SELECT conname FROM pg_constraint "
+                "WHERE conrelid = 'envios_mensaje'::regclass AND contype = 'c' "
+                "AND pg_get_constraintdef(oid) ILIKE '%(estado)%'"
+            )).fetchall()
+            if not filas:
+                return
+            for (conname,) in filas:
+                conn.execute(text(
+                    f'ALTER TABLE envios_mensaje DROP CONSTRAINT IF EXISTS "{conname}"'
+                ))
+        print("Migración: envios_mensaje sin CHECK de estado (PostgreSQL)")
+        return
+
+    if dialecto != "sqlite":
+        return
+
     with engine.begin() as conn:
         sql_tabla = conn.execute(text(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='envios_mensaje'"
@@ -486,6 +577,42 @@ def init_db():
     _asegurar_parametros_base()
     _asegurar_parametros_backoffice()
     _asegurar_plantillas_whatsapp()
+    _asegurar_pagos_aplicaciones()
+
+
+def _asegurar_pagos_aplicaciones():
+    """Retrofill de la pivote pagos↔cuotas (T3.2).
+
+    Todo pago histórico con cuota asociada debe tener al menos una fila en
+    `pagos_aplicaciones` con su propio desglose (un pago convencional = una
+    aplicación). Idempotente: se procesa solo el remanente sin fila.
+    """
+    from app.models.models import Pago, PagoAplicacion
+    from sqlalchemy import exists
+
+    with SessionLocal() as db:
+        filas = (
+            db.query(Pago)
+            .filter(
+                Pago.cuota_id.isnot(None),
+                Pago.estado_pago != "devuelto",
+                ~exists().where(PagoAplicacion.pago_id == Pago.id),
+            )
+            .all()
+        )
+        if not filas:
+            return
+        for pago in filas:
+            db.add(PagoAplicacion(
+                pago_id=pago.id,
+                cuota_id=pago.cuota_id,
+                valor=pago.valor_pagado or 0.0,
+                capital=pago.capital_pagado or 0.0,
+                interes=pago.interes_pagado or 0.0,
+                mora=pago.mora_pagada or 0.0,
+            ))
+        db.commit()
+        print(f"Retrofill: {len(filas)} fila(s) añadidas a pagos_aplicaciones")
 
 
 def get_db():
