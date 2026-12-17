@@ -240,6 +240,7 @@ def enviar_masivo(
     plantilla_id: int,
     tipo: str = "proximos",
     dias: int = 3,
+    forzar: bool = False,
 ) -> dict:
     """Envía el recordatorio masivo por WhatsApp a todos los destinatarios
     del segmento (solo clientes con teléfono). Usa la deduplicación diaria
@@ -252,7 +253,7 @@ def enviar_masivo(
 
     plantilla = recordatorios_service._plantilla(db, plantilla_id)
     conteo = recordatorios_service.enviar(
-        db, plantilla_id, tipo, dias
+        db, plantilla_id, tipo, dias, forzar=forzar
     )
     return {
         "plantilla": plantilla.nombre,
@@ -294,9 +295,48 @@ def historial_envios(
             "plantilla_id": e.plantilla_id,
             "estado": e.estado,
             "motivo": e.motivo,
-            "respuesta_proveedor": (e.respuesta_proveedor or "")[:200],
-            "error_detalle": (e.error_detalle or "")[:200],
+            "respuesta_proveedor": (e.respuesta_proveedor or "")[:2000],
+            "error_detalle": (e.error_detalle or "")[:2000],
             "whatsapp_message_id": e.whatsapp_message_id,
+        }
+        for e in filas
+    ]
+
+
+def eventos_webhook(db: Session, limit: int = 50) -> list[dict]:
+    """Últimos eventos crudos recibidos del webhook de WhatsApp (diagnóstico).
+
+    Admin ve todos los eventos; un prestamista solo los que corresponden a
+    mensajes de sus propios envíos.
+    """
+    from app.core.context import usuario_actual_rol
+    from app.models.models import EventoWebhookWhatsApp
+
+    query = db.query(EventoWebhookWhatsApp)
+    if usuario_actual_rol.get() != "admin":
+        propios = (
+            db.query(EnvioMensaje.whatsapp_message_id)
+            .filter(
+                EnvioMensaje.usuario_id == usuario_actual_id.get(),
+                EnvioMensaje.whatsapp_message_id.isnot(None),
+            )
+            .subquery()
+        )
+        query = query.filter(EventoWebhookWhatsApp.message_id.in_(propios))
+    filas = (
+        query.order_by(EventoWebhookWhatsApp.fecha.desc())
+        .limit(max(1, min(limit, 200)))
+        .all()
+    )
+    return [
+        {
+            "id": e.id,
+            "fecha": str(e.fecha),
+            "tipo": e.tipo,
+            "message_id": e.message_id,
+            "estado": e.estado,
+            "firma_valida": e.firma_valida,
+            "payload": (e.payload or "")[:8000],
         }
         for e in filas
     ]

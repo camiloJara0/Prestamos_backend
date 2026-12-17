@@ -23,7 +23,7 @@ import os
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from app.db.database import SessionLocal
-from app.models.models import EnvioMensaje
+from app.models.models import EnvioMensaje, EventoWebhookWhatsApp
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ async def recibir_eventos(request: Request):
     """Recibe los eventos de Meta y actualiza la trazabilidad de envíos."""
     payload_raw = await request.body()
 
+    firma_valida = True
     secreto = (os.getenv("WHATSAPP_APP_SECRET") or "").strip()
     if secreto:
         firma = request.headers.get("X-Hub-Signature-256", "")
@@ -71,30 +72,71 @@ async def recibir_eventos(request: Request):
             secreto.encode(), payload_raw, hashlib.sha256
         ).hexdigest()
         if not hmac.compare_digest(firma, esperada):
-            return {"ok": False}
+            logger.warning(
+                "[WEBHOOK] Firma X-Hub-Signature-256 inválida; evento rechazado"
+            )
+            firma_valida = False
 
     try:
         payload = json.loads(payload_raw or b"{}")
     except Exception:  # noqa: BLE001 - nunca lanzar hacia Meta
-        return {"ok": True}
+        _procesar(
+            {"_raw": payload_raw.decode("utf-8", errors="replace")[:4000]},
+            firma_valida=firma_valida,
+        )
+        return {"ok": firma_valida}
 
-    _procesar(payload)
-    return {"ok": True}
+    _procesar(payload, firma_valida=firma_valida)
+    return {"ok": firma_valida}
 
 
-def _procesar(payload: dict, db=None) -> None:
+def _guardar_evento(
+    db, tipo: str, message_id, estado, payload, firma_valida: bool = True
+) -> None:
+    """Guarda en la bitácora cruda lo que envió Meta (para diagnóstico)."""
+    try:
+        db.add(
+            EventoWebhookWhatsApp(
+                tipo=tipo,
+                message_id=str(message_id) if message_id else None,
+                estado=str(estado) if estado else None,
+                firma_valida=firma_valida,
+                payload=json.dumps(payload, ensure_ascii=False)[:8000],
+            )
+        )
+        db.commit()
+    except Exception:  # noqa: BLE001 - la bitácora nunca rompe el webhook
+        db.rollback()
+        logger.exception("[WEBHOOK] No se pudo guardar la bitácora del evento")
+
+
+def _procesar(payload: dict, db=None, firma_valida: bool = True) -> None:
     """Procesa el payload; si no se inyecta `db` abre una sesión propia."""
     propia = db is None
     if propia:
         db = SessionLocal()
     try:
+        if not firma_valida:
+            _guardar_evento(db, "rechazado", None, None, payload, firma_valida=False)
+            return
+        eventos = 0
         for entry in payload.get("entry") or []:
             for change in entry.get("changes") or []:
                 value = change.get("value") or {}
                 for estado in value.get("statuses") or []:
+                    eventos += 1
+                    _guardar_evento(
+                        db, "status", estado.get("id"), estado.get("status"), estado
+                    )
                     _registrar_estado(db, estado)
                 for mensaje in value.get("messages") or []:
+                    eventos += 1
+                    _guardar_evento(
+                        db, "message", mensaje.get("id"), "recibido", mensaje
+                    )
                     _registrar_recibido(db, mensaje)
+        if eventos == 0:
+            _guardar_evento(db, "otro", None, None, payload)
     except Exception:  # noqa: BLE001 - el webhook nunca rompe el servicio
         logger.exception("[WEBHOOK] Error procesando evento de WhatsApp")
     finally:
@@ -115,6 +157,10 @@ def _registrar_estado(db, evento: dict) -> None:
         .first()
     )
     if not fila:
+        logger.warning(
+            "[WEBHOOK] Estado %s para %s sin EnvioMensaje asociado",
+            nuevo, message_id,
+        )
         return
 
     if nuevo == "fallido":
@@ -129,6 +175,9 @@ def _registrar_estado(db, evento: dict) -> None:
 
     fila.respuesta_proveedor = json.dumps(evento, ensure_ascii=False)[:2000]
     db.commit()
+    logger.info(
+        "[WEBHOOK] Envío %s → estado %s (msg %s)", fila.id, fila.estado, message_id
+    )
 
 
 def _registrar_recibido(db, mensaje: dict) -> None:

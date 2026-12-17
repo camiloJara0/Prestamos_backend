@@ -45,10 +45,14 @@ def disparar(
     contexto: dict,
     dedupe_clave: str | None = None,
     cliente_id: int | None = None,
+    forzar: bool = False,
 ) -> dict:
-    """Envía un mensaje automático con deduplicación opcional. Nunca lanza."""
+    """Envía un mensaje automático con deduplicación opcional. Nunca lanza.
+
+    `forzar=True` ignora la deduplicación diaria (envíos manuales de prueba).
+    """
     try:
-        if dedupe_clave and _dedupe(db, dedupe_clave):
+        if not forzar and dedupe_clave and _dedupe(db, dedupe_clave):
             return {"estado": "omitido", "motivo": "Evento ya notificado hoy"}
         from app.services.canales import enviar_por_canal
 

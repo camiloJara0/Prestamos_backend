@@ -232,11 +232,14 @@ def previsualizar(db: Session, plantilla_id: int, tipo: str, dias: int) -> dict:
     }
 
 
-def enviar(db: Session, plantilla_id: int, tipo: str, dias: int) -> dict:
+def enviar(
+    db: Session, plantilla_id: int, tipo: str, dias: int, forzar: bool = False
+) -> dict:
     """Envía el recordatorio a todos los destinatarios por el canal de la plantilla.
 
     Usa eventos_mensajeria.disparar para deduplicar por día y registrar cada
-    resultado en envios_mensaje sin lanzar excepciones.
+    resultado en envios_mensaje sin lanzar excepciones. Con `forzar=True`
+    (envío manual de pruebas) se ignora la deduplicación diaria.
     """
     from app.services.eventos_mensajeria import disparar
 
@@ -257,6 +260,7 @@ def enviar(db: Session, plantilla_id: int, tipo: str, dias: int) -> dict:
             contexto=contexto,
             dedupe_clave=f"recordatorio:{tipo}:{cuota.id}:{hoy_iso}",
             cliente_id=cliente.id,
+            forzar=forzar,
         )
         estado = resultado.get("estado", "fallido")
         conteo[mapa_estado.get(estado, "fallidos")] += 1

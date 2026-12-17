@@ -32,10 +32,28 @@ def _id_plantilla(plantilla) -> int | None:
     return plantilla.id
 
 
+def _env_int(nombre: str, defecto: int) -> int:
+    try:
+        return int((os.getenv(nombre) or "").strip() or defecto)
+    except ValueError:
+        return defecto
+
+
 def _ventana_permitida() -> tuple[bool, str]:
-    inicio = int(os.getenv("SMS_HORA_INICIO", "8"))
-    fin = int(os.getenv("SMS_HORA_FIN", "20"))
-    hora = datetime.now().hour
+    inicio = _env_int("SMS_HORA_INICIO", 8)
+    fin = _env_int("SMS_HORA_FIN", 20)
+    # En Render el servidor corre en UTC: 08-20 UTC = 03:00-15:00 Colombia,
+    # lo que marcaba "omitido" casi todo el día. Se evalúa la ventana en la
+    # zona horaria de negocio (override con ZONA_HORARIA_MENSAJERIA).
+    zona = os.getenv("ZONA_HORARIA_MENSAJERIA", "America/Bogota")
+    ahora = datetime.now()
+    try:
+        from zoneinfo import ZoneInfo
+
+        ahora = datetime.now(ZoneInfo(zona))
+    except Exception:  # noqa: BLE001 - sin zona disponible, hora local del servidor
+        pass
+    hora = ahora.hour
     if inicio <= hora < fin:
         return True, ""
     return False, f"Fuera de la ventana de envío permitida ({inicio:02d}:00-{fin:02d}:00)"

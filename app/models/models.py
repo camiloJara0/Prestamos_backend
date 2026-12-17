@@ -808,6 +808,24 @@ class EnvioMensaje(Base):
     plantilla = relationship("PlantillaMensaje")
 
 
+class EventoWebhookWhatsApp(Base):
+    """Bitácora cruda de eventos recibidos del webhook de WhatsApp (Meta).
+
+    Permite diagnosticar la entrega real de los mensajes: qué reportó Meta
+    (sent/delivered/read/failed con sus errores), si el evento siquiera llegó
+    y si la firma X-Hub-Signature-256 fue válida.
+    """
+    __tablename__ = "webhook_eventos_whatsapp"
+
+    id = Column(Integer, primary_key=True, index=True)
+    fecha = Column(DateTime, default=datetime.utcnow, index=True)
+    firma_valida = Column(Boolean, default=True, nullable=False)
+    tipo = Column(String(20), nullable=True)  # status | message | rechazado | otro
+    message_id = Column(String(120), nullable=True, index=True)
+    estado = Column(String(30), nullable=True)  # sent/delivered/read/failed/recibido
+    payload = Column(Text, nullable=True)  # JSON crudo del evento
+
+
 class HistorialImportacion(Base):
     """Bitácora de importaciones masivas Excel/CSV (Fase 4).
 

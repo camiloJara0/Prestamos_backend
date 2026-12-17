@@ -68,6 +68,7 @@ class EnvioMasivoIn(BaseModel):
     plantilla_id: int
     tipo: str = Query("proximos", pattern="^(proximos|vencidos)$")
     dias: int = Query(3, ge=0, le=90)
+    forzar: bool = False
 
 
 def _mascarar(valor: str) -> str:
@@ -180,7 +181,8 @@ def enviar_masivo(
     uid = usuario_actual_id.get()
     verificar_rate_limit(f"wa_masivo:{uid}", maximo=5, ventana_segundos=60)
     return service.enviar_masivo(
-        db, plantilla_id=datos.plantilla_id, tipo=datos.tipo, dias=datos.dias
+        db, plantilla_id=datos.plantilla_id, tipo=datos.tipo, dias=datos.dias,
+        forzar=datos.forzar,
     )
 
 
@@ -200,6 +202,16 @@ def historial_envios(
     return service.historial_envios(
         db, page=page, limit=limit, canal=canal, estado=estado, cliente_id=cliente_id
     )
+
+
+@router.get("/webhook-eventos")
+def webhook_eventos(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    """Eventos crudos recibidos del webhook de Meta (diagnóstico de entrega)."""
+    return service.eventos_webhook(db, limit=limit)
 
 
 @router.get("/variables")

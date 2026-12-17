@@ -44,4 +44,6 @@ def enviar(
     current_user: dict = Depends(require_rol("admin", "prestamista")),
 ):
     """Envío masivo del recordatorio a todos los destinatarios del criterio."""
-    return recordatorio_service.enviar(db, body.plantilla_id, body.tipo, body.dias)
+    return recordatorio_service.enviar(
+        db, body.plantilla_id, body.tipo, body.dias, forzar=body.forzar
+    )
