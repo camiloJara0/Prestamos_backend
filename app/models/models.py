@@ -43,6 +43,9 @@ class Cliente(Base):
     telefono_referencia = Column(String(20))
     observaciones = Column(Text)
     estado = Column(Enum("activo", "inactivo", name="estado_cliente"), default="activo")
+    # Consentimiento para recibir notificaciones (NULL = no registrado, se asume
+    # aceptado por compatibilidad; False = opt-out explícito, se bloquean envíos).
+    acepta_notificaciones = Column(Boolean, default=True, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -804,6 +807,11 @@ class EnvioMensaje(Base):
     whatsapp_message_id = Column(String(120), nullable=True)
     respuesta_proveedor = Column(Text, nullable=True)
     error_detalle = Column(Text, nullable=True)
+    # Plantilla oficial de Meta usada (estadísticas) y mensaje respondido (hilo).
+    meta_plantilla_id = Column(
+        Integer, ForeignKey("plantillas_meta.id"), nullable=True, index=True
+    )
+    responde_a_id = Column(Integer, ForeignKey("envios_mensaje.id"), nullable=True)
 
     plantilla = relationship("PlantillaMensaje")
 
@@ -824,6 +832,61 @@ class EventoWebhookWhatsApp(Base):
     message_id = Column(String(120), nullable=True, index=True)
     estado = Column(String(30), nullable=True)  # sent/delivered/read/failed/recibido
     payload = Column(Text, nullable=True)  # JSON crudo del evento
+
+
+class PlantillaMeta(Base):
+    """Plantilla oficial de WhatsApp (Meta Cloud API) sincronizada con la app.
+
+    El catálogo es por WABA: varios prestamistas pueden compartir la misma
+    cuenta de WhatsApp Business y reutilizar las mismas plantillas mediante
+    parámetros dinámicos (sin duplicarlas en Meta).
+    """
+    __tablename__ = "plantillas_meta"
+    __table_args__ = (
+        UniqueConstraint(
+            "waba_id", "name", "language", name="uq_plantillas_meta_waba_nombre_idioma"
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    # Creador de la plantilla (NULL = sincronizada / corporativa).
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), index=True, nullable=True)
+    waba_id = Column(String(50), nullable=False, index=True)
+    meta_template_id = Column(String(50), nullable=True, index=True)
+    name = Column(String(512), nullable=False)
+    language = Column(String(20), nullable=False, default="es")
+    category = Column(String(30), nullable=True)  # UTILITY | MARKETING | AUTHENTICATION
+    # APPROVED | PENDING | REJECTED | PAUSED | DISABLED | ...
+    status = Column(String(30), nullable=True, index=True)
+    rejected_reason = Column(String(100), nullable=True)
+    components = Column(Text, nullable=True)  # JSON crudo de Meta
+    parametros = Column(Integer, default=0)  # parámetros del cuerpo ({{1}}..{{n}})
+    quality_score = Column(Text, nullable=True)
+    ultima_sincronizacion = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class PlantillaMetaVinculo(Base):
+    """Vínculo plantilla interna (por prestamista) ↔ plantilla oficial de Meta.
+
+    Una plantilla interna apunta a una sola plantilla de Meta (Unique en
+    plantilla_id); varias internas pueden reutilizar la misma de Meta.
+    """
+    __tablename__ = "plantilla_meta_vinculos"
+    __table_args__ = (
+        UniqueConstraint("plantilla_id", name="uq_vinculo_plantilla"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), index=True, nullable=True)
+    plantilla_id = Column(
+        Integer, ForeignKey("plantillas_mensaje.id"), nullable=False, index=True
+    )
+    plantilla_meta_id = Column(
+        Integer, ForeignKey("plantillas_meta.id"), nullable=False, index=True
+    )
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class HistorialImportacion(Base):

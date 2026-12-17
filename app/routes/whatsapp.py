@@ -214,6 +214,30 @@ def webhook_eventos(
     return service.eventos_webhook(db, limit=limit)
 
 
+# ---------------------------------------------------------------------------
+# Conversaciones (respuestas entrantes de los clientes)
+# ---------------------------------------------------------------------------
+@router.get("/conversaciones")
+def listar_conversaciones(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    """Hilos de WhatsApp agrupados por número (más recientes primero)."""
+    return service.conversaciones(db, limit=limit)
+
+
+@router.get("/conversaciones/{telefono}")
+def ver_conversacion(
+    telefono: str,
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    """Mensajes entrantes y salientes de un número (orden cronológico)."""
+    return service.conversacion(db, telefono, limit=limit)
+
+
 @router.get("/variables")
 def variables_disponibles(
     _usuario: dict = Depends(get_current_user),

@@ -36,6 +36,7 @@ from app.routes import (
     usuarios,
     webhook_whatsapp,
     whatsapp,
+    whatsapp_meta,
 )
 
 load_dotenv()
@@ -240,5 +241,6 @@ for _router in backoffice.routers:
     app.include_router(_router)
 
 app.include_router(whatsapp.router)
+app.include_router(whatsapp_meta.router)
 # Webhook público de WhatsApp Business API (sin auth: verificación de Meta)
 app.include_router(webhook_whatsapp.router)

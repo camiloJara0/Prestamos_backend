@@ -340,3 +340,113 @@ def eventos_webhook(db: Session, limit: int = 50) -> list[dict]:
         }
         for e in filas
     ]
+
+
+# ---------------------------------------------------------------------------
+# Conversaciones (hilos de WhatsApp con respuestas entrantes)
+# ---------------------------------------------------------------------------
+def _clave_telefono(telefono: str) -> str:
+    """Últimos 10 dígitos para agrupar variantes (+57, 57, espacios)."""
+    digitos = "".join(c for c in (telefono or "") if c.isdigit())
+    return digitos[-10:] if len(digitos) > 10 else digitos
+
+
+def conversaciones(db: Session, limit: int = 50) -> list[dict]:
+    """Hilos de WhatsApp agrupados por número, del más reciente al más viejo.
+
+    Incluye salientes (enviado/entregado/leído/fallido) y entrantes
+    ('recibido'). Los mensajes ambiguos (usuario_id NULL) solo los ve admin.
+    """
+    filas = (
+        aplicar_filtro_usuario(db.query(EnvioMensaje), EnvioMensaje)
+        .filter(EnvioMensaje.canal == "whatsapp")
+        .order_by(EnvioMensaje.fecha.desc())
+        .limit(3000)
+        .all()
+    )
+    grupos: dict[str, dict] = {}
+    for envio in filas:
+        clave = _clave_telefono(envio.destinatario)
+        if not clave:
+            continue
+        grupo = grupos.get(clave)
+        if grupo is None:
+            grupo = {
+                "telefono": clave,
+                "cliente_id": None,
+                "cliente_nombre": None,
+                "ultimo_mensaje": (envio.cuerpo or "")[:160],
+                "ultima_fecha": envio.fecha,
+                "ultimo_estado": envio.estado,
+                "ultima_direccion": (
+                    "entrante" if envio.estado == "recibido" else "saliente"
+                ),
+                "total": 0,
+                "recibidos": 0,
+            }
+            grupos[clave] = grupo
+        grupo["total"] += 1
+        if envio.estado == "recibido":
+            grupo["recibidos"] += 1
+        if grupo["cliente_id"] is None and envio.cliente_id is not None:
+            grupo["cliente_id"] = envio.cliente_id
+
+    ids = {g["cliente_id"] for g in grupos.values() if g["cliente_id"] is not None}
+    if ids:
+        nombres = dict(
+            db.query(Cliente.id, Cliente.nombre).filter(Cliente.id.in_(ids)).all()
+        )
+        for grupo in grupos.values():
+            grupo["cliente_nombre"] = nombres.get(grupo["cliente_id"])
+
+    items = sorted(
+        grupos.values(), key=lambda g: g["ultima_fecha"], reverse=True
+    )
+    return [
+        {**grupo, "ultima_fecha": str(grupo["ultima_fecha"])}
+        for grupo in items[: max(1, min(limit, 200))]
+    ]
+
+
+def conversacion(db: Session, telefono: str, limit: int = 100) -> dict:
+    """Mensajes (entrantes y salientes) de un número, en orden cronológico."""
+    clave = _clave_telefono(telefono)
+    if not clave:
+        raise HTTPException(status_code=400, detail="Teléfono inválido.")
+    filas = (
+        aplicar_filtro_usuario(db.query(EnvioMensaje), EnvioMensaje)
+        .filter(
+            EnvioMensaje.canal == "whatsapp",
+            EnvioMensaje.destinatario.like(f"%{clave}"),
+        )
+        .order_by(EnvioMensaje.fecha.desc())
+        .limit(max(1, min(limit, 500)))
+        .all()
+    )
+    cliente_id = next((e.cliente_id for e in filas if e.cliente_id), None)
+    cliente = (
+        db.query(Cliente).filter(Cliente.id == cliente_id).first()
+        if cliente_id
+        else None
+    )
+    return {
+        "telefono": clave,
+        "cliente": (
+            {"id": cliente.id, "nombre": cliente.nombre} if cliente else None
+        ),
+        "mensajes": [
+            {
+                "id": e.id,
+                "fecha": str(e.fecha),
+                "direccion": "entrante" if e.estado == "recibido" else "saliente",
+                "estado": e.estado,
+                "asunto": e.asunto,
+                "cuerpo": e.cuerpo,
+                "cliente_id": e.cliente_id,
+                "whatsapp_message_id": e.whatsapp_message_id,
+                "responde_a_id": e.responde_a_id,
+                "error_detalle": (e.error_detalle or "")[:500],
+            }
+            for e in reversed(filas)
+        ],
+    }

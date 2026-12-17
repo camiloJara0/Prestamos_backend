@@ -21,9 +21,10 @@ import logging
 import os
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from sqlalchemy import or_
 
 from app.db.database import SessionLocal
-from app.models.models import EnvioMensaje, EventoWebhookWhatsApp
+from app.models.models import Cliente, EnvioMensaje, EventoWebhookWhatsApp
 
 logger = logging.getLogger(__name__)
 
@@ -180,8 +181,47 @@ def _registrar_estado(db, evento: dict) -> None:
     )
 
 
+def _normalizar_telefono(telefono: str) -> str:
+    """Últimos 10 dígitos (número nacional colombiano) para comparar."""
+    digitos = "".join(c for c in (telefono or "") if c.isdigit())
+    return digitos[-10:] if len(digitos) > 10 else digitos
+
+
+def _cliente_por_telefono(db, telefono: str):
+    """Resuelve el cliente dueño del número.
+
+    Devuelve (cliente, motivo). Si varios clientes comparten el número el
+    mensaje queda sin dueño (usuario_id NULL, visible solo para admin).
+    """
+    nacional = _normalizar_telefono(telefono)
+    if not nacional:
+        return None, "sin telefono"
+    variantes = {nacional, f"57{nacional}", f"+57{nacional}"}
+    candidatos = (
+        db.query(Cliente)
+        .filter(
+            or_(
+                Cliente.telefono.in_(variantes),
+                Cliente.telefono.like(f"%{nacional}"),
+            )
+        )
+        .all()
+    )
+    unicos = {c.id: c for c in candidatos}
+    if len(unicos) == 1:
+        return next(iter(unicos.values())), None
+    if len(unicos) > 1:
+        return None, "ambiguo"
+    return None, "desconocido"
+
+
 def _registrar_recibido(db, mensaje: dict) -> None:
-    """Registra la respuesta entrante del cliente (estado 'recibido')."""
+    """Registra la respuesta entrante del cliente (estado 'recibido').
+
+    Vincula el mensaje al cliente/prestamista cuando el teléfono es
+    inequívoco, marca el mensaje respondido (`responde_a_id`) y notifica al
+    prestamista para que la vea en la app.
+    """
     message_id = mensaje.get("id")
     if message_id:
         existente = (
@@ -198,17 +238,80 @@ def _registrar_recibido(db, mensaje: dict) -> None:
     if isinstance(contenido, dict):
         texto = str(contenido.get("body") or "")
 
+    remitente = str(mensaje.get("from") or "")
+    cliente, motivo_resolucion = _cliente_por_telefono(db, remitente)
+    nacional = _normalizar_telefono(remitente)
+
+    # Hilo: mensaje citado explícitamente o el último saliente al número.
+    responde_a_id = None
+    respondido = (mensaje.get("context") or {}).get("id")
+    if respondido:
+        previo = (
+            db.query(EnvioMensaje)
+            .filter(EnvioMensaje.whatsapp_message_id == respondido)
+            .first()
+        )
+        if previo:
+            responde_a_id = previo.id
+    if responde_a_id is None and nacional:
+        query_previo = db.query(EnvioMensaje).filter(
+            EnvioMensaje.canal == "whatsapp",
+            EnvioMensaje.estado.in_(("enviado", "entregado", "leido")),
+            EnvioMensaje.destinatario.like(f"%{nacional}"),
+        )
+        if cliente is not None:
+            query_previo = query_previo.filter(
+                EnvioMensaje.cliente_id == cliente.id
+            )
+        previo = query_previo.order_by(EnvioMensaje.fecha.desc()).first()
+        if previo:
+            responde_a_id = previo.id
+
+    motivos = {
+        "ambiguo": "Mensaje entrante ambiguo: varios clientes comparten el teléfono",
+        "desconocido": "Mensaje entrante de número no registrado",
+        "sin telefono": "Mensaje entrante sin teléfono",
+    }
+    motivo = motivos.get(
+        motivo_resolucion, "Mensaje entrante vía webhook de WhatsApp"
+    )
+
     db.add(
         EnvioMensaje(
             canal="whatsapp",
-            destinatario=str(mensaje.get("from") or ""),
-            asunto="Respuesta de cliente",
+            destinatario=remitente,
+            asunto="Respuesta de cliente" if cliente else "Mensaje entrante",
             cuerpo=texto,
             estado="recibido",
-            motivo="Mensaje entrante vía webhook de WhatsApp",
+            motivo=motivo,
             plantilla_id=None,
             whatsapp_message_id=message_id,
             respuesta_proveedor=json.dumps(mensaje, ensure_ascii=False)[:2000],
+            cliente_id=cliente.id if cliente else None,
+            usuario_id=cliente.usuario_id if cliente else None,
+            responde_a_id=responde_a_id,
         )
     )
     db.commit()
+    logger.info(
+        "[WEBHOOK] Mensaje recibido de %s (cliente %s, motivo %s)",
+        remitente,
+        cliente.id if cliente else "-",
+        motivo_resolucion or "ok",
+    )
+
+    if cliente and cliente.usuario_id:
+        try:
+            from app.services.notificacion import registrar_notificacion
+
+            registrar_notificacion(
+                db,
+                usuario_id=cliente.usuario_id,
+                titulo="Nuevo mensaje de WhatsApp",
+                mensaje=f"{cliente.nombre}: {(texto or tipo)[:200]}",
+                url="/notificaciones",
+                tipo="whatsapp",
+            )
+        except Exception:  # noqa: BLE001 - la notificación nunca rompe el webhook
+            db.rollback()
+            logger.exception("[WEBHOOK] No se pudo notificar la respuesta entrante")

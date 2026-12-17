@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.context import aplicar_filtro_usuario, usuario_actual_id
-from app.models.models import EnvioMensaje, PlantillaMensaje
+from app.models.models import EnvioMensaje, PlantillaMensaje, PlantillaMetaVinculo
 
 _VARIABLE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 
@@ -343,6 +343,10 @@ def eliminar_plantilla(db: Session, plantilla_id: int) -> None:
             status_code=400,
             detail="La plantilla tiene envíos registrados y no puede eliminarse. Desactívela en su lugar.",
         )
+    # El vínculo con la plantilla de Meta es FK: eliminarlo antes (Postgres).
+    db.query(PlantillaMetaVinculo).filter(
+        PlantillaMetaVinculo.plantilla_id == plantilla_id
+    ).delete()
     db.delete(plantilla)
     db.commit()
 
@@ -385,6 +389,7 @@ def registrar_envio(
     respuesta_proveedor: str | None = None,
     error_detalle: str | None = None,
     whatsapp_message_id: str | None = None,
+    meta_plantilla_id: int | None = None,
 ) -> EnvioMensaje:
     registro = EnvioMensaje(
         canal=canal,
@@ -400,6 +405,7 @@ def registrar_envio(
         respuesta_proveedor=respuesta_proveedor,
         error_detalle=error_detalle,
         whatsapp_message_id=whatsapp_message_id,
+        meta_plantilla_id=meta_plantilla_id,
     )
     db.add(registro)
     db.commit()
