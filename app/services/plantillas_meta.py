@@ -154,29 +154,58 @@ def _contar_parametros(components) -> int:
         (c for c in components or [] if str(c.get("type", "")).upper() == "BODY"),
         None,
     )
-    numeros = [
-        int(n) for n in _PLACEHOLDER.findall(str((body or {}).get("text") or ""))
-    ]
-    return max(numeros) if numeros else 0
+    texto = str((body or {}).get("text") or "")
+    orden = _orden_de_cuerpo(texto)
+    if not orden:
+        return 0
+    if all(nombre.isdigit() for nombre in orden):
+        return max(int(nombre) for nombre in orden)
+    return len(orden)
 
 
-def _parametros_body(components) -> tuple[int, str]:
-    """Valida la estructura de la plantilla y devuelve (n parámetros, cuerpo)."""
+def _detalle_parametros_body(
+    components,
+) -> tuple[int, str, str, list[str]]:
+    """Devuelve (n parámetros, cuerpo, formato, nombres) del componente BODY.
+
+    Meta admite plantillas POSITIONAL (`{{1}}`, `{{2}}`...) y NAMED
+    (`{{cliente_nombre}}`, ...). Aquí se detecta el formato desde el cuerpo
+    para enviar el payload correcto en cada caso.
+    """
     body = next(
         (c for c in components or [] if str(c.get("type", "")).upper() == "BODY"),
         None,
     )
     texto = str((body or {}).get("text") or "")
-    numeros = sorted({int(n) for n in _PLACEHOLDER.findall(texto)})
-    n = max(numeros) if numeros else 0
-    if numeros and numeros != list(range(1, n + 1)):
+    orden = _orden_de_cuerpo(texto)
+    if not orden:
+        return 0, texto, "positional", []
+    if all(nombre.isdigit() for nombre in orden):
+        numeros = sorted({int(nombre) for nombre in orden})
+        n = max(numeros)
+        if numeros != list(range(1, n + 1)):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "La plantilla de Meta tiene parámetros no consecutivos; "
+                    "no es compatible con el envío automático."
+                ),
+            )
+        return n, texto, "positional", []
+    if any(nombre.isdigit() for nombre in orden):
         raise HTTPException(
             status_code=400,
             detail=(
-                "La plantilla de Meta tiene parámetros no consecutivos; "
-                "no es compatible con el envío automático."
+                "La plantilla de Meta mezcla parámetros posicionales y con "
+                "nombre; no es compatible con el envío automático."
             ),
         )
+    return len(orden), texto, "named", orden
+
+
+def _parametros_body(components) -> tuple[int, str]:
+    """Valida la estructura de la plantilla y devuelve (n parámetros, cuerpo)."""
+    n, texto, _, _ = _detalle_parametros_body(components)
     header = next(
         (c for c in components or [] if str(c.get("type", "")).upper() == "HEADER"),
         None,
@@ -190,7 +219,7 @@ def _parametros_body(components) -> tuple[int, str]:
                     "soporta cuerpo de texto."
                 ),
             )
-        if _PLACEHOLDER.search(str(header.get("text") or "")):
+        if _VARIABLE.search(str(header.get("text") or "")):
             raise HTTPException(
                 status_code=400,
                 detail="La plantilla requiere parámetros de encabezado; no soportado.",
@@ -198,7 +227,7 @@ def _parametros_body(components) -> tuple[int, str]:
     for comp in components or []:
         if str(comp.get("type", "")).upper() == "BUTTONS":
             for boton in comp.get("buttons") or []:
-                if _PLACEHOLDER.search(str(boton.get("url") or "")):
+                if _VARIABLE.search(str(boton.get("url") or "")):
                     raise HTTPException(
                         status_code=400,
                         detail="La plantilla requiere parámetros en botones; no soportado.",
@@ -227,7 +256,23 @@ def _sanitizar_nombre(valor: str) -> str:
     return (nombre or "plantilla_whatsapp")[:512]
 
 
-def _preview(texto_body: str, valores: list[str]) -> str:
+def _preview(
+    texto_body: str,
+    valores: list[str],
+    formato: str = "positional",
+    nombres: list[str] | None = None,
+) -> str:
+    if formato == "named" and nombres:
+        mapa = {
+            nombre: (valores[i] if i < len(valores) else "")
+            for i, nombre in enumerate(nombres)
+        }
+
+        def _reemplazar_nombre(match: re.Match) -> str:
+            return mapa.get(match.group(1), match.group(0))
+
+        return _VARIABLE.sub(_reemplazar_nombre, texto_body or "")[:4000]
+
     def _reemplazar(match: re.Match) -> str:
         indice = int(match.group(1)) - 1
         return valores[indice] if 0 <= indice < len(valores) else match.group(0)
@@ -1436,7 +1481,9 @@ def enviar_plantilla(
                 ),
             )
 
-    n_params, texto_body = _parametros_body(_componentes(fila))
+    n_params, texto_body, formato_body, nombres_body = _detalle_parametros_body(
+        _componentes(fila)
+    )
     contexto_envio = _contexto_envio(db, cliente, cuota, prestamo, contexto)
 
     if parametros is not None:
@@ -1451,6 +1498,23 @@ def enviar_plantilla(
             )
     elif n_params == 0:
         valores = []
+    elif formato_body == "named":
+        valores = []
+        faltantes: list[str] = []
+        for nombre_param in nombres_body:
+            valor = contexto_envio.get(nombre_param)
+            texto_valor = "" if valor is None else str(valor)
+            if not texto_valor.strip():
+                faltantes.append(nombre_param)
+            valores.append(texto_valor)
+        if faltantes:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Faltan valores para los parámetros de '{fila.name}': "
+                    f"{', '.join(faltantes)}."
+                ),
+            )
     else:
         orden = _orden_variables(
             db, fila, uid, interna.id if interna is not None else None
@@ -1489,10 +1553,19 @@ def enviar_plantilla(
 
     componentes_envio = []
     if valores:
+        if formato_body == "named" and nombres_body:
+            parametros_componente = [
+                {"type": "text", "parameter_name": nombre, "text": valor}
+                for nombre, valor in zip(nombres_body, valores)
+            ]
+        else:
+            parametros_componente = [
+                {"type": "text", "text": valor} for valor in valores
+            ]
         componentes_envio = [
             {
                 "type": "body",
-                "parameters": [{"type": "text", "text": v} for v in valores],
+                "parameters": parametros_componente,
             }
         ]
     payload = {
@@ -1507,7 +1580,7 @@ def enviar_plantilla(
     if componentes_envio:
         payload["template"]["components"] = componentes_envio
 
-    cuerpo_preview = _preview(texto_body, valores)
+    cuerpo_preview = _preview(texto_body, valores, formato_body, nombres_body)
     plantilla_tracking = (
         interna.id if interna is not None else _vinculo_de(db, fila.id, uid)
     )
