@@ -45,6 +45,12 @@ load_dotenv()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    try:
+        from app.services.plantillas_meta import vincular_fijas_en_segundo_plano
+
+        vincular_fijas_en_segundo_plano()
+    except Exception:  # noqa: BLE001
+        pass
     iniciar_scheduler()  # <-- Inicia el scheduler al arrancar la app
     yield
     scheduler.shutdown()  # <-- Detiene el scheduler limpiamente al apagar la app

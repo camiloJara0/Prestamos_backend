@@ -28,6 +28,7 @@ class PlantillaOut(BaseModel):
     asunto: Optional[str] = None
     cuerpo: str
     activa: bool
+    fija: bool = False
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

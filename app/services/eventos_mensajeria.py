@@ -46,6 +46,9 @@ def disparar(
     dedupe_clave: str | None = None,
     cliente_id: int | None = None,
     forzar: bool = False,
+    usuario_id: int | None = None,
+    cuota_id: int | None = None,
+    plantilla_id: int | None = None,
 ) -> dict:
     """Envía un mensaje automático con deduplicación opcional. Nunca lanza.
 
@@ -59,6 +62,8 @@ def disparar(
         return enviar_por_canal(
             db, canal, destinatario, clave, contexto,
             dedupe_clave=dedupe_clave, cliente_id=cliente_id,
+            usuario_id=usuario_id, cuota_id=cuota_id,
+            plantilla_id=plantilla_id, forzar=forzar,
         )
     except Exception:  # noqa: BLE001 - la mensajería nunca rompe el negocio
         logger.exception("[EVENTOS] Error disparando %s/%s", clave, canal)
@@ -95,6 +100,7 @@ def notificar_pago_confirmado(
     seguida del comprobante PDF adjunto. Un fallo no revierte el pago."""
     if not cliente or not cliente.telefono:
         return
+    dueno = cliente.usuario_id or usuario_actual_id.get()
     disparar(
         db,
         clave="pago_confirmado",
@@ -109,6 +115,8 @@ def notificar_pago_confirmado(
         },
         dedupe_clave=f"pago_confirmado:pago:{pago.id}",
         cliente_id=cliente.id,
+        usuario_id=dueno,
+        cuota_id=cuota.id if cuota else None,
     )
     _enviar_comprobante_automatico(db, pago, cuota, cliente)
 
@@ -133,7 +141,7 @@ def _enviar_comprobante_automatico(
             nombre_archivo=f"Comprobante_{pago.referencia_recibo}.pdf",
             asunto=f"Comprobante de pago {pago.referencia_recibo}",
             dedupe_clave=f"comprobante:pago:{pago.id}",
-            usuario_id=usuario_actual_id.get(),
+            usuario_id=cliente.usuario_id or usuario_actual_id.get(),
             cliente_id=cliente.id,
         )
     except Exception:  # noqa: BLE001 - el comprobante automático no rompe el pago
@@ -168,6 +176,12 @@ def notificar_mora_aviso(
         },
         dedupe_clave=f"mora_aviso:cuota:{cuota.id}:{date.today().isoformat()}",
         cliente_id=cliente.id,
+        usuario_id=(
+            (cuota.prestamo.usuario_id if cuota.prestamo else None)
+            or cliente.usuario_id
+            or usuario_actual_id.get()
+        ),
+        cuota_id=cuota.id,
     )
 
 
@@ -183,6 +197,7 @@ def notificar_bienvenida(db: Session, cliente: Cliente) -> None:
         contexto={**_cliente_base(cliente), **_empresa_contexto(db)},
         dedupe_clave=f"cliente_bienvenida:cliente:{cliente.id}",
         cliente_id=cliente.id,
+        usuario_id=cliente.usuario_id or usuario_actual_id.get(),
     )
 
 
@@ -192,15 +207,12 @@ def notificar_prestamo_creado(
     """Resumen inicial del préstamo por WhatsApp al cliente."""
     if not cliente or not cliente.telefono:
         return
-    try:
-        from app.services.canales import enviar_whatsapp_directo
-        from app.services.plantillas import (
-            obtener_plantilla,
-            renderizar,
-            _contexto_extendido,
-        )
-
-        contexto = _contexto_extendido(db, {
+    disparar(
+        db,
+        clave="prestamo_creado",
+        canal=CANAL_CLIENTE,
+        destinatario=cliente.telefono,
+        contexto={
             **_cliente_base(cliente),
             "prestamo_id": prestamo.id,
             "prestamo_monto": f"{prestamo.capital_prestado:,.0f}",
@@ -211,20 +223,13 @@ def notificar_prestamo_creado(
                 if primera_cuota and primera_cuota.fecha_vencimiento
                 else "—"
             ),
-        })
-        plantilla_db = obtener_plantilla(db, "prestamo_creado", CANAL_CLIENTE)
-        cuerpo = renderizar(
-            plantilla_db.cuerpo if plantilla_db else "", contexto
-        )
-        enviar_whatsapp_directo(
-            db,
-            destinatario=cliente.telefono,
-            cuerpo=cuerpo,
-            asunto="Préstamo registrado",
-            plantilla_id=plantilla_db.id if plantilla_db else None,
-            dedupe_clave=f"prestamo_creado:prestamo:{prestamo.id}",
-            usuario_id=usuario_actual_id.get() or prestamo.usuario_id,
-            cliente_id=cliente.id,
-        )
-    except Exception:  # noqa: BLE001 - la mensajería nunca rompe el negocio
-        logger.exception("[EVENTOS] Error notificando préstamo creado")
+        },
+        dedupe_clave=f"prestamo_creado:prestamo:{prestamo.id}",
+        cliente_id=cliente.id,
+        usuario_id=(
+            prestamo.usuario_id
+            or cliente.usuario_id
+            or usuario_actual_id.get()
+        ),
+        cuota_id=primera_cuota.id if primera_cuota else None,
+    )

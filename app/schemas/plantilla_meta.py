@@ -19,6 +19,7 @@ class PlantillaMetaOut(BaseModel):
     parametros: int = 0
     quality_score: str | None = None
     plantilla_id: int | None = None
+    fija: bool = False
     ultima_sincronizacion: datetime | None = None
 
 

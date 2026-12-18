@@ -18,7 +18,7 @@ Cloud API.
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.core.context import usuario_actual_id
+from app.core.context import usuario_actual_id, usuario_actual_rol
 from app.db.database import SessionLocal
 from app.dependencies.auth import get_current_user
 from app.schemas.plantilla_meta import (
@@ -58,6 +58,27 @@ def sincronizar_plantillas(
     uid = usuario_actual_id.get()
     verificar_rate_limit(f"wa_meta_sync:{uid}", maximo=5, ventana_segundos=60)
     return service.sincronizar(db)
+
+
+@router.post("/vincular-fijas")
+def vincular_plantillas_fijas(
+    refrescar: bool = Query(False),
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    """Reintenta la vinculación de las plantillas predeterminadas con Meta."""
+    uid = usuario_actual_id.get()
+    rol = usuario_actual_rol.get()
+    verificar_rate_limit(f"wa_meta_vincular:{uid}", maximo=10, ventana_segundos=60)
+    if rol == "admin":
+        ids = None
+    elif uid is not None:
+        ids = [uid]
+    else:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=401, detail="Sin usuario autenticado")
+    return service.vincular_fijas(db, usuario_ids=ids, refrescar=refrescar)
 
 
 @router.post("/crear", status_code=201)

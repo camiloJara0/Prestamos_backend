@@ -357,19 +357,27 @@ def _notificar_decision(db: Session, solicitud: SolicitudPrestamo, aprobada: boo
     cliente = solicitud.cliente
     if cliente and cliente.telefono:
         try:
-            from app.services.canales import enviar_por_canal
+            from app.services.eventos_mensajeria import disparar
 
-            enviar_por_canal(
+            dueno = solicitud.usuario_creador_id or cliente.usuario_id
+            disparar(
                 db,
-                canal="sms",
-                destinatario=cliente.telefono,
                 clave="solicitud_decidida",
+                canal="whatsapp",
+                destinatario=cliente.telefono,
                 contexto={
                     "nombre": cliente.nombre.split()[0] if cliente.nombre else "cliente",
+                    "cliente_nombre": cliente.nombre or "",
+                    "cliente_documento": cliente.cedula or "",
+                    "cliente_telefono": cliente.telefono or "",
+                    "cliente_direccion": cliente.direccion or "",
                     "monto": f"{solicitud.monto_solicitado:,.0f}",
                     "estado": "aprobada" if aprobada else "rechazada",
                     "motivo": solicitud.motivo_decision or "—",
                 },
+                dedupe_clave=f"solicitud_decidida:{solicitud.id}",
+                cliente_id=cliente.id,
+                usuario_id=dueno,
             )
         except Exception:  # noqa: BLE001
             logger.exception("Error enviando aviso de decisión al cliente")

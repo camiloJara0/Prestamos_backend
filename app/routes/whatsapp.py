@@ -217,25 +217,65 @@ def webhook_eventos(
 # ---------------------------------------------------------------------------
 # Conversaciones (respuestas entrantes de los clientes)
 # ---------------------------------------------------------------------------
+@router.get("/no-leidos")
+def conversaciones_no_leidas(
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    return {"no_leidos": service.total_no_leidos(db)}
+
+
 @router.get("/conversaciones")
 def listar_conversaciones(
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
     _usuario: dict = Depends(get_current_user),
 ):
-    """Hilos de WhatsApp agrupados por número (más recientes primero)."""
+    """Hilos agrupados por (usuario_id, teléfono), más recientes primero."""
     return service.conversaciones(db, limit=limit)
+
+
+@router.get("/conversaciones/por-cliente/{cliente_id}")
+def ver_conversacion_por_cliente(
+    cliente_id: int,
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    """Hilo de WhatsApp del cliente (o hilo vacío si aún no hay historial)."""
+    return service.conversacion_por_cliente(db, cliente_id, limit=limit)
 
 
 @router.get("/conversaciones/{telefono}")
 def ver_conversacion(
     telefono: str,
     limit: int = Query(100, ge=1, le=500),
+    usuario_id: Optional[int] = Query(None, ge=1),
+    sin_usuario: bool = False,
     db: Session = Depends(get_db),
     _usuario: dict = Depends(get_current_user),
 ):
-    """Mensajes entrantes y salientes de un número (orden cronológico)."""
-    return service.conversacion(db, telefono, limit=limit)
+    """Mensajes del hilo (usuario_id, teléfono) en orden cronológico."""
+    return service.conversacion(
+        db,
+        telefono,
+        limit=limit,
+        usuario_id=usuario_id,
+        sin_usuario=sin_usuario,
+    )
+
+
+@router.post("/conversaciones/{telefono}/leer")
+def marcar_conversacion_leida(
+    telefono: str,
+    usuario_id: Optional[int] = Query(None, ge=1),
+    sin_usuario: bool = False,
+    db: Session = Depends(get_db),
+    _usuario: dict = Depends(get_current_user),
+):
+    return service.marcar_conversacion_leida(
+        db, telefono, usuario_id=usuario_id, sin_usuario=sin_usuario
+    )
 
 
 @router.get("/variables")

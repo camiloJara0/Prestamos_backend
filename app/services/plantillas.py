@@ -17,6 +17,42 @@ from app.models.models import EnvioMensaje, PlantillaMensaje, PlantillaMetaVincu
 
 _VARIABLE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 
+META_PLANTILLAS_PREDETERMINADAS = {
+    "recordatorio_vencimiento": "2226832171243790",
+    "cliente_bienvenida": "1020598734453621",
+    "mora_aviso": "2141507853171622",
+    "pago_confirmado": "1500413012212528",
+    "prestamo_creado": "1108897212211630",
+    "recordatorio_gracia": "1602035381688042",
+    "solicitud_decidida": "30147996748126203",
+}
+_CLAVES_FIJAS = frozenset(META_PLANTILLAS_PREDETERMINADAS)
+_IDS_META_FIJOS = frozenset(META_PLANTILLAS_PREDETERMINADAS.values())
+
+
+def es_plantilla_fija(plantilla_o_clave, canal: str | None = None) -> bool:
+    if canal is None:
+        clave = getattr(plantilla_o_clave, "clave", "")
+        canal = getattr(plantilla_o_clave, "canal", "")
+    else:
+        clave = plantilla_o_clave
+    return str(canal or "").lower() == "whatsapp" and str(clave or "") in _CLAVES_FIJAS
+
+
+def es_meta_plantilla_fija(meta_template_id: str | None) -> bool:
+    return str(meta_template_id or "").strip() in _IDS_META_FIJOS
+
+
+def _bloquear_edicion_fija(plantilla: PlantillaMensaje) -> None:
+    if es_plantilla_fija(plantilla):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Las plantillas predeterminadas de WhatsApp están bloqueadas "
+                "durante la etapa de pruebas."
+            ),
+        )
+
 # ---------------------------------------------------------------------------
 # Canal principal: WHATSAPP. Las plantillas base de SMS se retiran de esta
 # lista (el canal SMS sigue soportado por la arquitectura: basta volver a
@@ -307,6 +343,11 @@ def get_plantilla(db: Session, plantilla_id: int) -> PlantillaMensaje:
 
 def crear_plantilla(db: Session, datos) -> PlantillaMensaje:
     dueño = usuario_actual_id.get()
+    if es_plantilla_fija(datos.clave, datos.canal):
+        raise HTTPException(
+            status_code=400,
+            detail="Esa clave está reservada para una plantilla predeterminada de WhatsApp.",
+        )
     # La clave es única POR USUARIO (dos prestamistas pueden tener la misma).
     existente = (
         aplicar_filtro_usuario(db.query(PlantillaMensaje), PlantillaMensaje)
@@ -324,6 +365,7 @@ def crear_plantilla(db: Session, datos) -> PlantillaMensaje:
 
 def actualizar_plantilla(db: Session, plantilla_id: int, datos) -> PlantillaMensaje:
     plantilla = get_plantilla(db, plantilla_id)
+    _bloquear_edicion_fija(plantilla)
     for campo, valor in datos.model_dump(exclude_unset=True).items():
         setattr(plantilla, campo, valor)
     db.commit()
@@ -333,6 +375,7 @@ def actualizar_plantilla(db: Session, plantilla_id: int, datos) -> PlantillaMens
 
 def eliminar_plantilla(db: Session, plantilla_id: int) -> None:
     plantilla = get_plantilla(db, plantilla_id)
+    _bloquear_edicion_fija(plantilla)
     envios_recientes = (
         aplicar_filtro_usuario(db.query(EnvioMensaje), EnvioMensaje)
         .filter(EnvioMensaje.plantilla_id == plantilla_id, EnvioMensaje.estado == "enviado")
@@ -519,6 +562,7 @@ def sembrar_plantillas_base(db: Session, usuario_id: int) -> int:
     claves que ya existan para el usuario.
     """
     creadas = 0
+    reactivadas = 0
     for defecto in PLANTILLAS_POR_DEFECTO:
         existe = (
             db.query(PlantillaMensaje)
@@ -530,6 +574,9 @@ def sembrar_plantillas_base(db: Session, usuario_id: int) -> int:
             .first()
         )
         if existe:
+            if es_plantilla_fija(existe) and not existe.activa:
+                existe.activa = True
+                reactivadas += 1
             continue
         db.add(
             PlantillaMensaje(
@@ -543,6 +590,6 @@ def sembrar_plantillas_base(db: Session, usuario_id: int) -> int:
             )
         )
         creadas += 1
-    if creadas:
+    if creadas or reactivadas:
         db.commit()
     return creadas

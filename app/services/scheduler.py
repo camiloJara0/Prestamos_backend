@@ -186,11 +186,21 @@ def _whatsapp_recordatorio(db, cliente, cuota, texto_tiempo, clave="recordatorio
             obtener_telefono_empresa,
         )
 
+        prestamo = cuota.prestamo
         enviar_por_canal(
             db,
             canal="whatsapp",
             destinatario=cliente.telefono,
             clave=clave,
+            dedupe_clave=(
+                f"{clave}:cuota:{cuota.id}:{date.today().isoformat()}"
+            ),
+            cliente_id=cliente.id,
+            usuario_id=(
+                (prestamo.usuario_id if prestamo else None)
+                or cliente.usuario_id
+            ),
+            cuota_id=cuota.id,
             contexto={
                 "nombre": cliente.nombre.split()[0] if cliente.nombre else "cliente",
                 "cliente_nombre": cliente.nombre or "",

@@ -728,6 +728,12 @@ class PlantillaMensaje(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    @property
+    def fija(self) -> bool:
+        from app.services.plantillas import es_plantilla_fija
+
+        return es_plantilla_fija(self)
+
 
 class Contrato(Base):
     """Contrato electrónico generado y firmado (RF-066)."""
@@ -800,6 +806,7 @@ class EnvioMensaje(Base):
     # Sin CHECK para permitir los estados de entrega de WhatsApp
     # (pendiente/enviado/entregado/leído) además de omitido/fallido.
     estado = Column(String(30), default="enviado", nullable=False, index=True)
+    revisado = Column(Boolean, default=True, nullable=False, index=True)
     motivo = Column(String(255), nullable=True)
     dedupe_clave = Column(String(120), nullable=True)  # RF-079: evita duplicados por evento/día
     fecha = Column(DateTime, default=datetime.utcnow)

@@ -261,6 +261,8 @@ def enviar(
             dedupe_clave=f"recordatorio:{tipo}:{cuota.id}:{hoy_iso}",
             cliente_id=cliente.id,
             forzar=forzar,
+            usuario_id=prestamo.usuario_id or cliente.usuario_id,
+            cuota_id=cuota.id,
         )
         estado = resultado.get("estado", "fallido")
         conteo[mapa_estado.get(estado, "fallidos")] += 1

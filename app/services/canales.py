@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 
 from fastapi import HTTPException
 
-from app.models.models import PlantillaMensaje
+from app.core.context import usuario_actual_id
+from app.models.models import Cliente, PlantillaMensaje
 from app.services.plantillas import componer_mensaje, registrar_envio
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,109 @@ def _resolver_proveedor(canal: str) -> str:
     return (os.getenv(variable) or "ninguno").lower()
 
 
+def _dueno_envio(
+    db: Session, cliente_id: int | None, usuario_id: int | None
+) -> int | None:
+    if cliente_id is not None:
+        cliente = db.query(Cliente).filter(Cliente.id == cliente_id).first()
+        if cliente is not None and cliente.usuario_id is not None:
+            return cliente.usuario_id
+    return usuario_id if usuario_id is not None else usuario_actual_id.get()
+
+
+def _es_motivo_omision_plantilla(motivo: str) -> bool:
+    texto = (motivo or "").lower()
+    return any(
+        clave in texto
+        for clave in (
+            "inactiva",
+            "no está habilitada",
+            "no está vinculada",
+            "no se encontró la plantilla",
+            "no acepta notificaciones",
+            "cliente está inactivo",
+            "no tiene número",
+            "cliente_id es obligatorio",
+            "no está sincronizada",
+            "no se pudo vincular",
+        )
+    )
+
+
+def _enviar_whatsapp_proactivo(
+    db: Session,
+    *,
+    destinatario: str,
+    asunto: str,
+    cuerpo: str,
+    plantilla,
+    clave: str,
+    contexto: dict,
+    dedupe_clave: str | None,
+    cliente_id: int | None,
+    usuario_id: int | None,
+    cuota_id: int | None,
+    plantilla_id: int | None,
+    forzar: bool,
+) -> dict:
+    pid_registro = plantilla_id if plantilla_id is not None else _id_plantilla(plantilla)
+    pid = plantilla_id
+    uid = _dueno_envio(db, cliente_id, usuario_id)
+    proveedor = _resolver_proveedor("whatsapp")
+    if proveedor == "ninguno":
+        registro = registrar_envio(
+            db, "whatsapp", destinatario, asunto, cuerpo, "omitido",
+            "Proveedor de whatsapp no configurado", pid_registro,
+            dedupe_clave=dedupe_clave, usuario_id=uid, cliente_id=cliente_id,
+        )
+        return {"estado": "omitido", "motivo": registro.motivo}
+
+    permitido, motivo_ventana = _ventana_permitida()
+    if not permitido:
+        registro = registrar_envio(
+            db, "whatsapp", destinatario, asunto, cuerpo, "omitido", motivo_ventana,
+            pid_registro, dedupe_clave=dedupe_clave, usuario_id=uid, cliente_id=cliente_id,
+        )
+        return {"estado": "omitido", "motivo": registro.motivo}
+
+    from app.services.plantillas_meta import enviar_plantilla
+
+    try:
+        return enviar_plantilla(
+            db,
+            None,
+            cliente_id=cliente_id,
+            cuota_id=cuota_id,
+            forzar=forzar,
+            usuario_id=uid,
+            clave=clave,
+            plantilla_id=pid,
+            contexto=contexto,
+            dedupe_clave=dedupe_clave,
+            destinatario=destinatario,
+            asunto=asunto,
+            simular=proveedor == "piloto",
+        )
+    except HTTPException as exc:
+        motivo = str(exc.detail)
+        estado = "omitido" if _es_motivo_omision_plantilla(motivo) else "fallido"
+        registro = registrar_envio(
+            db, "whatsapp", destinatario or "(sin destinatario)", asunto, cuerpo,
+            estado, motivo[:255], pid_registro, dedupe_clave=dedupe_clave,
+            usuario_id=uid, cliente_id=cliente_id,
+            error_detalle=motivo[:4000] if estado == "fallido" else None,
+        )
+        return {"estado": estado, "motivo": registro.motivo}
+    except Exception as exc:  # noqa: BLE001 - el fallo no revierte el evento
+        logger.error("[CANALES] Error enviando plantilla WhatsApp a %s: %s", destinatario, exc)
+        registro = registrar_envio(
+            db, "whatsapp", destinatario or "(sin destinatario)", asunto, cuerpo,
+            "fallido", str(exc)[:255], pid_registro, dedupe_clave=dedupe_clave,
+            usuario_id=uid, cliente_id=cliente_id, error_detalle=str(exc)[:4000],
+        )
+        return {"estado": "fallido", "motivo": registro.motivo}
+
+
 def enviar_por_canal(
     db: Session,
     canal: str,
@@ -72,6 +176,10 @@ def enviar_por_canal(
     contexto: dict,
     dedupe_clave: str | None = None,
     cliente_id: int | None = None,
+    usuario_id: int | None = None,
+    cuota_id: int | None = None,
+    plantilla_id: int | None = None,
+    forzar: bool = False,
 ) -> dict:
     """Compone el mensaje desde la plantilla y lo envía por el canal indicado.
 
@@ -108,6 +216,23 @@ def enviar_por_canal(
             dedupe_clave=dedupe_clave, cliente_id=cliente_id,
         )
         return {"estado": "omitido", "motivo": registro.motivo}
+
+    if canal == "whatsapp":
+        return _enviar_whatsapp_proactivo(
+            db,
+            destinatario=destinatario,
+            asunto=asunto,
+            cuerpo=cuerpo,
+            plantilla=plantilla,
+            clave=clave,
+            contexto=contexto,
+            dedupe_clave=dedupe_clave,
+            cliente_id=cliente_id,
+            usuario_id=usuario_id,
+            cuota_id=cuota_id,
+            plantilla_id=plantilla_id,
+            forzar=forzar,
+        )
 
     if canal == "email":
         from app.services.email import enviar_correo
@@ -281,65 +406,120 @@ def enviar_whatsapp_directo(
     usuario_id: int | None = None,
     cliente_id: int | None = None,
 ) -> dict:
-    """Envía un mensaje libre (p. ej. comprobante con PDF adjunto) por WhatsApp.
+    """Envía texto libre o un documento por WhatsApp dentro de la ventana de 24 h.
 
-    Sin plantilla, sin ventana horaria (el prestamista lo dispara
-    manualmente). Siempre registra el resultado en envios_mensaje con la
-    trazabilidad completa (respuesta y error del proveedor).
-
-    Modos soportados: si `credenciales` no viene y hay `usuario_id`, se
-    intenta usar las credenciales propias del prestamista (Modo 2); si no
-    existen, se usan las corporativas del entorno (Modo 1).
+    Sin plantilla, sin ventana horaria (el prestamista lo dispara manualmente).
+    Valida consentimiento/estado del cliente y la ventana de conversación de
+    24 h desde el último entrante; fuera de ella omite y registra el motivo.
     """
-    from app.services.whatsapp import credenciales_de_usuario
+    from app.services.plantillas_meta import validar_ventana_24h
+    from app.services.whatsapp import (
+        _telefono_limpio,
+        credenciales_de_usuario,
+    )
 
-    if not credenciales and usuario_id is not None:
-        credenciales = credenciales_de_usuario(db, usuario_id)
+    uid = _dueno_envio(db, cliente_id, usuario_id)
+    cliente = (
+        db.query(Cliente).filter(Cliente.id == cliente_id).first()
+        if cliente_id is not None
+        else None
+    )
+    if not credenciales and uid is not None:
+        credenciales = credenciales_de_usuario(db, uid)
         modo = "propio" if credenciales else "corporativo"
     else:
         modo = "propio" if credenciales else "corporativo"
 
-    proveedor = _resolver_proveedor("whatsapp")
-    if not destinatario:
-        registrar_envio(db, "whatsapp", "(sin destinatario)", asunto, cuerpo,
-                        "omitido", "Cliente sin teléfono registrado",
-                        plantilla_id, dedupe_clave=dedupe_clave,
-                        usuario_id=usuario_id, cliente_id=cliente_id)
-        return {"estado": "omitido", "motivo": "Cliente sin teléfono registrado", "modo": modo}
+    telefono = _telefono_limpio(destinatario or "") if destinatario else ""
+    if cliente is not None:
+        if (cliente.estado or "activo") != "activo":
+            motivo = "El cliente está inactivo; no se envían notificaciones."
+            registrar_envio(
+                db, "whatsapp", telefono or "(sin destinatario)", asunto, cuerpo,
+                "omitido", motivo, plantilla_id, dedupe_clave=dedupe_clave,
+                usuario_id=uid, cliente_id=cliente_id,
+            )
+            return {"estado": "omitido", "motivo": motivo, "modo": modo}
+        if cliente.acepta_notificaciones is False:
+            motivo = "El cliente no acepta notificaciones (opt-out registrado)."
+            registrar_envio(
+                db, "whatsapp", telefono or "(sin destinatario)", asunto, cuerpo,
+                "omitido", motivo, plantilla_id, dedupe_clave=dedupe_clave,
+                usuario_id=uid, cliente_id=cliente_id,
+            )
+            return {"estado": "omitido", "motivo": motivo, "modo": modo}
+    if not telefono:
+        registrar_envio(
+            db, "whatsapp", "(sin destinatario)", asunto, cuerpo, "omitido",
+            "Cliente sin teléfono registrado", plantilla_id,
+            dedupe_clave=dedupe_clave, usuario_id=uid, cliente_id=cliente_id,
+        )
+        return {
+            "estado": "omitido",
+            "motivo": "Cliente sin teléfono registrado",
+            "modo": modo,
+        }
 
+    try:
+        validar_ventana_24h(db, uid, telefono)
+    except HTTPException as exc:
+        motivo = str(exc.detail)
+        registrar_envio(
+            db, "whatsapp", telefono, asunto, cuerpo, "omitido", motivo[:255],
+            plantilla_id, dedupe_clave=dedupe_clave,
+            usuario_id=uid, cliente_id=cliente_id,
+        )
+        return {"estado": "omitido", "motivo": motivo, "modo": modo}
+
+    proveedor = _resolver_proveedor("whatsapp")
     if proveedor == "ninguno":
-        registrar_envio(db, "whatsapp", destinatario, asunto, cuerpo, "omitido",
-                        "Proveedor de whatsapp no configurado",
-                        plantilla_id, dedupe_clave=dedupe_clave,
-                        usuario_id=usuario_id, cliente_id=cliente_id)
-        return {"estado": "omitido", "motivo": "Proveedor de WhatsApp no configurado", "modo": modo}
+        registrar_envio(
+            db, "whatsapp", telefono, asunto, cuerpo, "omitido",
+            "Proveedor de whatsapp no configurado", plantilla_id,
+            dedupe_clave=dedupe_clave, usuario_id=uid, cliente_id=cliente_id,
+        )
+        return {
+            "estado": "omitido",
+            "motivo": "Proveedor de WhatsApp no configurado",
+            "modo": modo,
+        }
 
     try:
         if proveedor == "piloto":
             logger.info(
                 "[CANALES] (whatsapp piloto/%s) a %s: %s | adjunto=%s",
-                modo, destinatario, cuerpo[:120], bool(documento),
+                modo, telefono, cuerpo[:120], bool(documento),
             )
-            registrar_envio(db, "whatsapp", destinatario, asunto, cuerpo, "enviado",
-                            f"Envío simulado por proveedor piloto (modo {modo})",
-                            plantilla_id, dedupe_clave=dedupe_clave,
-                            usuario_id=usuario_id, cliente_id=cliente_id)
+            registrar_envio(
+                db, "whatsapp", telefono, asunto, cuerpo, "enviado",
+                f"Envío simulado por proveedor piloto (modo {modo})",
+                plantilla_id, dedupe_clave=dedupe_clave,
+                usuario_id=uid, cliente_id=cliente_id,
+            )
             return {"estado": "enviado", "motivo": None, "modo": modo}
 
         respuesta = _enviar_whatsapp_cloud(
-            destinatario, cuerpo, documento, nombre_archivo, credenciales
+            telefono, cuerpo, documento, nombre_archivo, credenciales
         )
-        registrar_envio(db, "whatsapp", destinatario, asunto, cuerpo, "enviado", None,
-                        plantilla_id, dedupe_clave=dedupe_clave,
-                        usuario_id=usuario_id, cliente_id=cliente_id,
-                        whatsapp_message_id=respuesta.get("whatsapp_message_id"),
-                        respuesta_proveedor=str(respuesta)[:2000])
-        return {"estado": "enviado", "motivo": None, "modo": modo,
-                "whatsapp_message_id": respuesta.get("whatsapp_message_id")}
+        registrar_envio(
+            db, "whatsapp", telefono, asunto, cuerpo, "enviado", None,
+            plantilla_id, dedupe_clave=dedupe_clave,
+            usuario_id=uid, cliente_id=cliente_id,
+            whatsapp_message_id=respuesta.get("whatsapp_message_id"),
+            respuesta_proveedor=str(respuesta)[:2000],
+        )
+        return {
+            "estado": "enviado",
+            "motivo": None,
+            "modo": modo,
+            "whatsapp_message_id": respuesta.get("whatsapp_message_id"),
+        }
     except Exception as exc:  # noqa: BLE001 - el fallo no revierte el evento
-        logger.error("[CANALES] Error enviando whatsapp a %s: %s", destinatario, exc)
-        registrar_envio(db, "whatsapp", destinatario, asunto, cuerpo, "fallido", str(exc)[:255],
-                        plantilla_id, dedupe_clave=dedupe_clave,
-                        usuario_id=usuario_id, cliente_id=cliente_id,
-                        error_detalle=str(exc)[:4000])
+        logger.error("[CANALES] Error enviando whatsapp a %s: %s", telefono, exc)
+        registrar_envio(
+            db, "whatsapp", telefono, asunto, cuerpo, "fallido", str(exc)[:255],
+            plantilla_id, dedupe_clave=dedupe_clave,
+            usuario_id=uid, cliente_id=cliente_id,
+            error_detalle=str(exc)[:4000],
+        )
         return {"estado": "fallido", "motivo": str(exc)[:255], "modo": modo}

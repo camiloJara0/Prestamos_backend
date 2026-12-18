@@ -14,17 +14,14 @@ del webhook para los estados de entrega.
 import json
 import os
 import re
-from datetime import date, datetime
+import threading
+from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_
+from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Session
 
-from app.core.context import (
-    aplicar_filtro_usuario,
-    usuario_actual_id,
-    usuario_actual_rol,
-)
+from app.core.context import usuario_actual_id, usuario_actual_rol
 from app.models.models import (
     Cliente,
     EnvioMensaje,
@@ -33,13 +30,19 @@ from app.models.models import (
     PlantillaMetaVinculo,
     Prestamo,
     PrestamoCuota,
+    Usuario,
 )
 from app.services import plantillas as plantillas_service
 from app.services.plantillas import (
+    META_PLANTILLAS_PREDETERMINADAS,
     PLANTILLAS_POR_DEFECTO,
     VARIABLES_CONOCIDAS,
+    es_meta_plantilla_fija,
     registrar_envio,
 )
+
+_WABA_FIJAS = "corporativo"
+_VINCULACION_LOCK = threading.Lock()
 
 _API_BASE = "https://graph.facebook.com/v21.0"
 _CAMPOS_META = (
@@ -52,6 +55,20 @@ _PLACEHOLDER = re.compile(r"\{\{\s*(\d+)\s*\}\}")
 # ---------------------------------------------------------------------------
 # Credenciales y cliente HTTP de Meta
 # ---------------------------------------------------------------------------
+def _waba_valido(valor) -> str:
+    texto = str(valor or "").strip()
+    return texto if texto.isdigit() else ""
+
+
+def _credenciales_corporativas() -> dict:
+    return {
+        "access_token": (os.getenv("WHATSAPP_ACCESS_TOKEN") or "").strip(),
+        "phone_number_id": (os.getenv("WHATSAPP_PHONE_NUMBER_ID") or "").strip(),
+        "waba_id": _waba_valido(os.getenv("WHATSAPP_BUSINESS_ACCOUNT_ID")),
+        "modo": "corporativo",
+    }
+
+
 def _credenciales(db: Session, usuario_id: int | None = None) -> dict:
     """Credenciales del prestamista (Modo 2) o corporativas (Modo 1)."""
     from app.services.whatsapp import credenciales_de_usuario
@@ -66,14 +83,12 @@ def _credenciales(db: Session, usuario_id: int | None = None) -> dict:
         )
         modo = "propio"
     else:
-        token = os.getenv("WHATSAPP_ACCESS_TOKEN")
-        phone = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
-        waba = os.getenv("WHATSAPP_BUSINESS_ACCOUNT_ID")
-        modo = "corporativo"
+        corporativas = _credenciales_corporativas()
+        return corporativas
     return {
         "access_token": (token or "").strip(),
         "phone_number_id": (phone or "").strip(),
-        "waba_id": (waba or "").strip(),
+        "waba_id": _waba_valido(waba),
         "modo": modo,
     }
 
@@ -306,6 +321,7 @@ def _serializar(fila: PlantillaMeta, plantilla_id=None) -> dict:
         "parametros": fila.parametros or 0,
         "quality_score": fila.quality_score,
         "plantilla_id": plantilla_id,
+        "fija": es_meta_plantilla_fija(fila.meta_template_id),
         "ultima_sincronizacion": fila.ultima_sincronizacion,
     }
 
@@ -358,12 +374,32 @@ def _obtener_local(db: Session, plantilla_meta_id: int) -> PlantillaMeta:
         creds = _credenciales(db, uid)
         propio = fila.usuario_id is not None and fila.usuario_id == uid
         compartida = bool(creds["waba_id"]) and fila.waba_id == creds["waba_id"]
-        if not (propio or compartida):
+        fija = es_meta_plantilla_fija(fila.meta_template_id)
+        vinculo_propio = False
+        if uid is not None:
+            vinculo_propio = db.query(
+                exists().where(
+                    and_(
+                        PlantillaMetaVinculo.plantilla_meta_id == fila.id,
+                        PlantillaMensaje.id == PlantillaMetaVinculo.plantilla_id,
+                        PlantillaMensaje.usuario_id == uid,
+                    )
+                )
+            ).scalar()
+        if not (propio or compartida or fija or vinculo_propio):
             raise HTTPException(status_code=404, detail="Plantilla de Meta no encontrada.")
     return fila
 
 
 def _verificar_edicion(fila: PlantillaMeta) -> None:
+    if es_meta_plantilla_fija(fila.meta_template_id):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Las plantillas predeterminadas de WhatsApp están bloqueadas "
+                "durante la etapa de pruebas."
+            ),
+        )
     if usuario_actual_rol.get() == "admin":
         return
     uid = usuario_actual_id.get()
@@ -381,10 +417,15 @@ def _verificar_edicion(fila: PlantillaMeta) -> None:
 # Operaciones con Meta
 # ---------------------------------------------------------------------------
 def _obtener_desde_meta(
-    db: Session, meta_template_id: str, usuario_id=None
+    db: Session, meta_template_id: str, usuario_id=None, corporativo: bool = False
 ) -> PlantillaMeta:
     """Consulta la plantilla en Meta (estado real) y actualiza la copia local."""
-    creds = _credenciales(db, usuario_id)
+    es_fija = es_meta_plantilla_fija(meta_template_id)
+    creds = (
+        _credenciales_corporativas()
+        if (corporativo or es_fija)
+        else _credenciales(db, usuario_id)
+    )
     if not creds["access_token"]:
         raise HTTPException(
             status_code=400,
@@ -399,7 +440,10 @@ def _obtener_desde_meta(
         params={"fields": _CAMPOS_META},
         headers=_headers(creds["access_token"]),
     )
-    waba = creds["waba_id"] or "sin_waba"
+    if es_fija or corporativo:
+        waba = _WABA_FIJAS
+    else:
+        waba = creds["waba_id"] or "sin_waba"
     return _upsert(db, datos, waba)
 
 
@@ -447,6 +491,121 @@ def sincronizar(db: Session) -> dict:
     }
 
 
+def vincular_fijas(
+    db: Session,
+    usuario_ids: list[int] | None = None,
+    refrescar: bool = False,
+) -> dict:
+    """Vincula las plantillas predeterminadas con sus IDs oficiales de Meta."""
+    if usuario_ids is None:
+        usuario_ids = [
+            uid
+            for (uid,) in (
+                db.query(Usuario.id)
+                .filter(Usuario.rol == "prestamista", Usuario.estado == "activo")
+                .order_by(Usuario.id.asc())
+                .all()
+            )
+        ]
+    else:
+        usuario_ids = sorted({int(uid) for uid in usuario_ids if uid is not None})
+
+    resumen = {
+        "usuarios": len(usuario_ids),
+        "vinculadas": 0,
+        "errores": [],
+        "plantillas": {},
+    }
+    creds = _credenciales_corporativas()
+    if not creds["access_token"]:
+        resumen["errores"].append(
+            "Falta WHATSAPP_ACCESS_TOKEN para consultar las plantillas de Meta."
+        )
+        return resumen
+
+    metas: dict[str, PlantillaMeta] = {}
+    for clave, meta_id in META_PLANTILLAS_PREDETERMINADAS.items():
+        fila = (
+            db.query(PlantillaMeta)
+            .filter(PlantillaMeta.meta_template_id == str(meta_id))
+            .first()
+        )
+        if fila is None or refrescar:
+            try:
+                fila = _obtener_desde_meta(
+                    db, str(meta_id), corporativo=True
+                )
+            except HTTPException as exc:
+                resumen["errores"].append(f"{clave}: {exc.detail}")
+                if fila is None:
+                    continue
+        metas[clave] = fila
+        resumen["plantillas"][clave] = {
+            "meta_template_id": fila.meta_template_id,
+            "name": fila.name,
+            "language": fila.language,
+            "status": fila.status,
+            "fija": True,
+        }
+
+    for uid in usuario_ids:
+        try:
+            plantillas_service.sembrar_plantillas_base(db, uid)
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            resumen["errores"].append(
+                f"usuario {uid}: no se pudieron preparar las plantillas ({type(exc).__name__})"
+            )
+            continue
+        for clave, fila in metas.items():
+            interna = (
+                db.query(PlantillaMensaje)
+                .filter(
+                    PlantillaMensaje.usuario_id == uid,
+                    PlantillaMensaje.canal == "whatsapp",
+                    PlantillaMensaje.clave == clave,
+                )
+                .first()
+            )
+            if not interna:
+                resumen["errores"].append(
+                    f"usuario {uid}: falta la plantilla interna '{clave}'."
+                )
+                continue
+            vinculo = (
+                db.query(PlantillaMetaVinculo)
+                .filter(PlantillaMetaVinculo.plantilla_id == interna.id)
+                .first()
+            )
+            if vinculo and vinculo.plantilla_meta_id == fila.id and vinculo.usuario_id == uid:
+                continue
+            _vincular(db, fila, interna.id, uid)
+            resumen["vinculadas"] += 1
+    return resumen
+
+
+def vincular_fijas_en_segundo_plano(usuario_ids: list[int] | None = None) -> None:
+    def _ejecutar() -> None:
+        with _VINCULACION_LOCK:
+            from app.db.database import SessionLocal
+
+            db = SessionLocal()
+            try:
+                vincular_fijas(db, usuario_ids=usuario_ids)
+            except Exception as exc:  # noqa: BLE001
+                db.rollback()
+                print(
+                    "[WhatsApp] No se pudo completar la vinculación de plantillas fijas:",
+                    type(exc).__name__,
+                )
+            finally:
+                db.close()
+
+    threading.Thread(
+        target=_ejecutar, daemon=True, name="whatsapp-vincular-fijas"
+    ).start()
+
+
 def listar(db: Session) -> list[dict]:
     """Plantillas del WABA del prestamista (o todas para admin)."""
     uid = usuario_actual_id.get()
@@ -456,6 +615,15 @@ def listar(db: Session) -> list[dict]:
         filtros = []
         if uid is not None:
             filtros.append(PlantillaMeta.usuario_id == uid)
+            filtros.append(
+                exists().where(
+                    and_(
+                        PlantillaMetaVinculo.plantilla_meta_id == PlantillaMeta.id,
+                        PlantillaMensaje.id == PlantillaMetaVinculo.plantilla_id,
+                        PlantillaMensaje.usuario_id == uid,
+                    )
+                )
+            )
         if creds["waba_id"]:
             filtros.append(PlantillaMeta.waba_id == creds["waba_id"])
         if not filtros:
@@ -494,6 +662,11 @@ def crear(db: Session, datos) -> dict:
         raise HTTPException(
             status_code=400,
             detail="Solo las plantillas del canal whatsapp se registran en Meta.",
+        )
+    if plantillas_service.es_plantilla_fija(plantilla):
+        raise HTTPException(
+            status_code=400,
+            detail="Las plantillas predeterminadas de WhatsApp ya están vinculadas a Meta.",
         )
     name = _sanitizar_nombre(datos.name or plantilla.clave)
     language = (datos.language or "es").strip()
@@ -691,8 +864,107 @@ def estadisticas(db: Session, plantilla_meta_id: int) -> dict:
 # ---------------------------------------------------------------------------
 # Envío con plantilla aprobada
 # ---------------------------------------------------------------------------
-def _orden_variables(db: Session, fila: PlantillaMeta, usuario_id) -> list[str]:
+def _clave_fija_por_meta(meta_template_id) -> str | None:
+    meta_id = str(meta_template_id or "").strip()
+    for clave, valor in META_PLANTILLAS_PREDETERMINADAS.items():
+        if str(valor) == meta_id:
+            return clave
+    return None
+
+
+def _telefono_clave_ventana(telefono: str) -> str:
+    digitos = "".join(c for c in (telefono or "") if c.isdigit())
+    return digitos[-10:] if len(digitos) > 10 else digitos
+
+
+def estado_ventana_24h(
+    db: Session,
+    usuario_id: int | None,
+    telefono: str,
+    ahora: datetime | None = None,
+) -> dict:
+    """Estado de la ventana de conversación de 24 h para un cliente.
+
+    La ventana se cuenta desde el último mensaje entrante del cliente hacia
+    el mismo prestamista. Sin entrante reciente no se permite texto libre ni
+    documentos; solo plantillas aprobadas.
+    """
+    clave = _telefono_clave_ventana(telefono)
+    momento = ahora or datetime.utcnow()
+    if not clave:
+        return {
+            "abierta": False,
+            "telefono": "",
+            "ultimo_entrante": None,
+            "expira_en": None,
+            "restante_segundos": 0,
+        }
+    ultimo = None
+    if usuario_id is not None:
+        ultimo = (
+            db.query(EnvioMensaje.fecha)
+            .filter(
+                EnvioMensaje.canal == "whatsapp",
+                EnvioMensaje.estado == "recibido",
+                EnvioMensaje.usuario_id == usuario_id,
+                EnvioMensaje.destinatario.like(f"%{clave}"),
+            )
+            .order_by(EnvioMensaje.fecha.desc(), EnvioMensaje.id.desc())
+            .first()
+        )
+    if ultimo:
+        ultimo = ultimo[0]
+    expira = ultimo + timedelta(hours=24) if ultimo else None
+    abierta = bool(expira and momento <= expira)
+    restante = (
+        max(0, int((expira - momento).total_seconds())) if abierta and expira else 0
+    )
+    return {
+        "abierta": abierta,
+        "telefono": clave,
+        "ultimo_entrante": ultimo.isoformat() if ultimo else None,
+        "expira_en": expira.isoformat() if expira else None,
+        "restante_segundos": restante,
+    }
+
+
+def validar_ventana_24h(
+    db: Session,
+    usuario_id: int | None,
+    telefono: str,
+    ahora: datetime | None = None,
+) -> dict:
+    estado = estado_ventana_24h(db, usuario_id, telefono, ahora=ahora)
+    if not estado["abierta"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Fuera de la ventana de 24 h de WhatsApp: solo es posible enviar "
+                "plantillas aprobadas por Meta."
+            ),
+        )
+    return estado
+
+
+def _orden_variables(
+    db: Session,
+    fila: PlantillaMeta,
+    usuario_id,
+    plantilla_id: int | None = None,
+) -> list[str]:
     """Orden de variables para mapear {{1}}..{{n}} a los datos del contexto."""
+    if plantilla_id is not None:
+        q = db.query(PlantillaMensaje).filter(PlantillaMensaje.id == plantilla_id)
+        if usuario_id is not None:
+            q = q.filter(
+                or_(
+                    PlantillaMensaje.usuario_id == usuario_id,
+                    PlantillaMensaje.usuario_id.is_(None),
+                )
+            )
+        interna = q.first()
+        if interna:
+            return _orden_de_cuerpo(interna.cuerpo)
     query = (
         db.query(PlantillaMetaVinculo)
         .join(
@@ -717,11 +989,17 @@ def _orden_variables(db: Session, fila: PlantillaMeta, usuario_id) -> list[str]:
         )
         if interna:
             return _orden_de_cuerpo(interna.cuerpo)
-    propia = (
-        aplicar_filtro_usuario(db.query(PlantillaMensaje), PlantillaMensaje)
-        .filter(PlantillaMensaje.clave == fila.name, PlantillaMensaje.canal == "whatsapp")
-        .first()
+    propia_q = db.query(PlantillaMensaje).filter(
+        PlantillaMensaje.clave == fila.name, PlantillaMensaje.canal == "whatsapp"
     )
+    if usuario_id is not None:
+        propia_q = propia_q.filter(
+            or_(
+                PlantillaMensaje.usuario_id == usuario_id,
+                PlantillaMensaje.usuario_id.is_(None),
+            )
+        )
+    propia = propia_q.first()
     if propia:
         return _orden_de_cuerpo(propia.cuerpo)
     for defecto in PLANTILLAS_POR_DEFECTO:
@@ -731,20 +1009,34 @@ def _orden_variables(db: Session, fila: PlantillaMeta, usuario_id) -> list[str]:
 
 
 def _cuota_objetivo(
-    db: Session, cliente_id: int, cuota_id: int | None
+    db: Session,
+    cliente_id: int,
+    cuota_id: int | None,
+    usuario_id: int | None = None,
 ) -> tuple[PrestamoCuota | None, Prestamo | None]:
     if cuota_id is not None:
-        cuota = (
-            aplicar_filtro_usuario(db.query(PrestamoCuota), PrestamoCuota)
-            .filter(PrestamoCuota.id == cuota_id)
-            .first()
+        query = (
+            db.query(PrestamoCuota)
+            .join(Prestamo, PrestamoCuota.prestamo_id == Prestamo.id)
+            .filter(
+                PrestamoCuota.id == cuota_id,
+                Prestamo.cliente_id == cliente_id,
+            )
         )
+        if usuario_id is not None:
+            query = query.filter(
+                or_(
+                    Prestamo.usuario_id == usuario_id,
+                    Prestamo.usuario_id.is_(None),
+                )
+            )
+        cuota = query.first()
         if not cuota or cuota.prestamo is None or cuota.prestamo.cliente_id != cliente_id:
             raise HTTPException(
                 status_code=404, detail="Cuota no encontrada para este cliente."
             )
         return cuota, cuota.prestamo
-    cuota = (
+    query = (
         db.query(PrestamoCuota)
         .join(Prestamo, PrestamoCuota.prestamo_id == Prestamo.id)
         .filter(
@@ -752,32 +1044,131 @@ def _cuota_objetivo(
             PrestamoCuota.estado.in_(("pendiente", "vencido", "parcial", "prorrogada")),
         )
     )
-    uid = usuario_actual_id.get()
-    if usuario_actual_rol.get() != "admin" and uid is not None:
-        cuota = cuota.filter(Prestamo.usuario_id == uid)
-    cuota = cuota.order_by(PrestamoCuota.fecha_vencimiento.asc()).first()
+    if usuario_id is not None:
+        query = query.filter(
+            or_(
+                Prestamo.usuario_id == usuario_id,
+                Prestamo.usuario_id.is_(None),
+            )
+        )
+    cuota = query.order_by(PrestamoCuota.fecha_vencimiento.asc()).first()
     return cuota, (cuota.prestamo if cuota else None)
 
 
-def enviar_plantilla(
+def _plantilla_interna_envio(
     db: Session,
-    meta_template_id: str,
-    cliente_id: int,
-    cuota_id: int | None = None,
-    parametros: list[str] | None = None,
-    forzar: bool = False,
+    *,
+    usuario_id: int | None,
+    clave: str | None = None,
+    plantilla_id: int | None = None,
+    exigir_activa: bool = True,
+) -> PlantillaMensaje | None:
+    if plantilla_id is not None:
+        query = db.query(PlantillaMensaje).filter(PlantillaMensaje.id == plantilla_id)
+        if usuario_id is not None:
+            query = query.filter(
+                or_(
+                    PlantillaMensaje.usuario_id == usuario_id,
+                    PlantillaMensaje.usuario_id.is_(None),
+                )
+            )
+        fila = query.first()
+    elif clave:
+        fila = None
+        if usuario_id is not None:
+            fila = (
+                db.query(PlantillaMensaje)
+                .filter(
+                    PlantillaMensaje.usuario_id == usuario_id,
+                    PlantillaMensaje.canal == "whatsapp",
+                    PlantillaMensaje.clave == clave,
+                )
+                .first()
+            )
+        if fila is None:
+            fila = (
+                db.query(PlantillaMensaje)
+                .filter(
+                    PlantillaMensaje.usuario_id.is_(None),
+                    PlantillaMensaje.canal == "whatsapp",
+                    PlantillaMensaje.clave == clave,
+                )
+                .first()
+            )
+    else:
+        fila = None
+    if fila is None:
+        return None
+    if exigir_activa and not fila.activa:
+        raise HTTPException(
+            status_code=400,
+            detail=f"La plantilla '{fila.clave}' está inactiva",
+        )
+    return fila
+
+
+def _meta_vinculada_a_plantilla(
+    db: Session, plantilla_id: int
+) -> tuple[PlantillaMeta | None, PlantillaMetaVinculo | None]:
+    vinculo = (
+        db.query(PlantillaMetaVinculo)
+        .filter(PlantillaMetaVinculo.plantilla_id == plantilla_id)
+        .first()
+    )
+    if not vinculo:
+        return None, None
+    fila = (
+        db.query(PlantillaMeta)
+        .filter(PlantillaMeta.id == vinculo.plantilla_meta_id)
+        .first()
+    )
+    if not fila:
+        return None, None
+    return fila, vinculo
+
+
+def _contexto_envio(
+    db: Session,
+    cliente: Cliente,
+    cuota: PrestamoCuota | None,
+    prestamo: Prestamo | None,
+    contexto_extra: dict | None = None,
 ) -> dict:
-    """Envía un mensaje `type=template` con una plantilla aprobada de Meta.
+    from app.services.plantillas import _contexto_extendido
 
-    Valida el estado real en Meta (solo APPROVED), el consentimiento del
-    cliente, completa los parámetros con datos del préstamo/cuota y registra
-    el resultado en `envios_mensaje` (el webhook actualiza los estados).
-    """
-    from app.services.whatsapp import _telefono_limpio
+    base = {
+        "nombre": (cliente.nombre or "").split()[0] if cliente.nombre else "cliente",
+        "cliente_nombre": cliente.nombre or "",
+        "cliente_documento": cliente.cedula or "",
+        "cliente_telefono": cliente.telefono or "",
+        "cliente_direccion": cliente.direccion or "",
+    }
+    if cuota is not None and prestamo is not None:
+        from app.services.recordatorios import _contexto as contexto_cuota
 
-    uid = usuario_actual_id.get()
-    creds = _credenciales(db, uid)
-    if not creds["access_token"] or not creds["phone_number_id"]:
+        base.update(contexto_cuota(cuota, prestamo, cliente, date.today()))
+    if contexto_extra:
+        base.update(contexto_extra)
+    return _contexto_extendido(db, base)
+
+
+def _credenciales_envio(
+    db: Session, usuario_id: int | None, es_fija: bool, simular: bool
+) -> dict:
+    if es_fija:
+        creds = _credenciales_corporativas()
+        creds = {**creds, "modo": "corporativo"}
+        if not simular and (not creds["access_token"] or not creds["phone_number_id"]):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "WhatsApp Cloud API corporativa no configurada: faltan "
+                    "WHATSAPP_ACCESS_TOKEN o WHATSAPP_PHONE_NUMBER_ID."
+                ),
+            )
+        return creds
+    creds = _credenciales(db, usuario_id)
+    if not simular and (not creds["access_token"] or not creds["phone_number_id"]):
         raise HTTPException(
             status_code=400,
             detail=(
@@ -785,26 +1176,201 @@ def enviar_plantilla(
                 "WHATSAPP_PHONE_NUMBER_ID (o las credenciales del prestamista)."
             ),
         )
+    return creds
 
-    fila = _obtener_desde_meta(db, meta_template_id, uid)
-    estado = (fila.status or "").upper()
-    if estado != "APPROVED":
+
+def _registrar_intento_plantilla(
+    db: Session,
+    *,
+    fila: PlantillaMeta | None,
+    plantilla: PlantillaMensaje | None,
+    telefono: str,
+    asunto: str | None,
+    cuerpo: str,
+    estado: str,
+    motivo: str | None,
+    usuario_id: int | None,
+    cliente_id: int | None,
+    dedupe_clave: str | None,
+    error_detalle: str | None = None,
+    respuesta_proveedor: str | None = None,
+    whatsapp_message_id: str | None = None,
+) -> EnvioMensaje:
+    return registrar_envio(
+        db,
+        "whatsapp",
+        telefono or "(sin destinatario)",
+        asunto or (f"Plantilla Meta: {fila.name}" if fila else "Plantilla Meta"),
+        cuerpo,
+        estado,
+        motivo,
+        plantilla.id if plantilla else None,
+        dedupe_clave=dedupe_clave,
+        usuario_id=usuario_id,
+        cliente_id=cliente_id,
+        error_detalle=error_detalle,
+        respuesta_proveedor=respuesta_proveedor,
+        whatsapp_message_id=whatsapp_message_id,
+        meta_plantilla_id=fila.id if fila else None,
+    )
+
+
+def _resolver_objetivo_plantilla(
+    db: Session,
+    *,
+    usuario_id: int | None,
+    meta_template_id: str | None = None,
+    clave: str | None = None,
+    plantilla_id: int | None = None,
+) -> tuple[PlantillaMeta | None, PlantillaMensaje | None, str]:
+    if meta_template_id is not None:
+        meta_id = str(meta_template_id).strip()
+        if not meta_id:
+            raise HTTPException(
+                status_code=400,
+                detail="El ID de plantilla de Meta es obligatorio.",
+            )
+        interna = None
+        if plantilla_id is not None or clave:
+            interna = _plantilla_interna_envio(
+                db,
+                usuario_id=usuario_id,
+                clave=clave,
+                plantilla_id=plantilla_id,
+                exigir_activa=True,
+            )
+            if interna is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"No se encontró la plantilla interna '{clave or plantilla_id}' "
+                        "del usuario."
+                    ),
+                )
+        fila = (
+            db.query(PlantillaMeta)
+            .filter(PlantillaMeta.meta_template_id == meta_id)
+            .first()
+        )
+        if interna is None:
+            clave_candidata = (
+                clave
+                or _clave_fija_por_meta(meta_id)
+                or ((fila.name or "").strip() if fila else "")
+            )
+            if clave_candidata:
+                interna = _plantilla_interna_envio(
+                    db,
+                    usuario_id=usuario_id,
+                    clave=clave_candidata,
+                    exigir_activa=False,
+                )
+        return fila, interna, meta_id
+
+    if not clave and plantilla_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Debe indicar la plantilla interna o el ID de plantilla de Meta.",
+        )
+    interna = _plantilla_interna_envio(
+        db,
+        usuario_id=usuario_id,
+        clave=clave,
+        plantilla_id=plantilla_id,
+        exigir_activa=True,
+    )
+    if interna is None:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"La plantilla '{fila.name}' no está habilitada en Meta "
-                f"(estado: {estado or 'desconocido'})."
+                f"No se encontró la plantilla interna '{clave or plantilla_id}' "
+                "para el prestamista."
             ),
         )
-    n_params, texto_body = _parametros_body(_componentes(fila))
+    fila, _ = _meta_vinculada_a_plantilla(db, interna.id)
+    if fila is None and es_plantilla_fija(interna):
+        resumen = vincular_fijas(db, usuario_ids=[usuario_id], refrescar=False)
+        fila, _ = _meta_vinculada_a_plantilla(db, interna.id)
+        if fila is None:
+            detalle = (
+                resumen["errores"][0]
+                if resumen.get("errores")
+                else "no se pudo consultar Meta"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No se pudo vincular la plantilla '{interna.clave}' con Meta: "
+                    f"{detalle}"
+                ),
+            )
+    if fila is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La plantilla '{interna.clave}' no está vinculada a una plantilla "
+                "aprobada de Meta."
+            ),
+        )
+    meta_id = (fila.meta_template_id or "").strip()
+    if not meta_id:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La plantilla '{interna.clave}' no tiene ID de plantilla de Meta; "
+                "sincroniza el catálogo."
+            ),
+        )
+    return fila, interna, meta_id
 
-    cliente = (
-        aplicar_filtro_usuario(db.query(Cliente), Cliente)
-        .filter(Cliente.id == cliente_id)
-        .first()
-    )
+
+def enviar_plantilla(
+    db: Session,
+    meta_template_id: str | None,
+    cliente_id: int | None,
+    cuota_id: int | None = None,
+    parametros: list[str] | None = None,
+    forzar: bool = False,
+    *,
+    usuario_id: int | None = None,
+    clave: str | None = None,
+    plantilla_id: int | None = None,
+    contexto: dict | None = None,
+    dedupe_clave: str | None = None,
+    destinatario: str | None = None,
+    asunto: str | None = None,
+    simular: bool = False,
+) -> dict:
+    """Envía un mensaje `type=template` con una plantilla aprobada de Meta.
+
+    Valida el estado real en Meta (solo APPROVED), el consentimiento del
+    cliente, completa los parámetros con datos del préstamo/cuota y registra
+    el resultado en `envios_mensaje` (el webhook actualiza los estados).
+    Es el punto único para envíos proactivos; `simular=True` solo registra el
+    resultado del proveedor piloto sin llamar a Meta.
+    """
+    from app.services.whatsapp import _telefono_limpio
+
+    if cliente_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="cliente_id es obligatorio para enviar una plantilla de WhatsApp.",
+        )
+    cliente = db.query(Cliente).filter(Cliente.id == cliente_id).first()
     if not cliente:
         raise HTTPException(status_code=404, detail="Cliente no encontrado.")
+
+    uid = usuario_id
+    if cliente.usuario_id is not None:
+        if uid is not None and uid != cliente.usuario_id:
+            raise HTTPException(
+                status_code=403,
+                detail="El cliente no pertenece al prestamista indicado.",
+            )
+        uid = cliente.usuario_id
+    if uid is None:
+        uid = usuario_actual_id.get()
+
     if (cliente.estado or "activo") != "activo":
         raise HTTPException(
             status_code=400,
@@ -815,30 +1381,64 @@ def enviar_plantilla(
             status_code=400,
             detail="El cliente no acepta notificaciones (opt-out registrado).",
         )
-    telefono = _telefono_limpio(cliente.telefono or "")
+    telefono = _telefono_limpio(destinatario or cliente.telefono or "")
     if not telefono:
         raise HTTPException(
             status_code=400,
             detail="El cliente no tiene número telefónico registrado.",
         )
 
-    cuota, prestamo = _cuota_objetivo(db, cliente.id, cuota_id)
-    if cuota and prestamo:
-        from app.services.recordatorios import _contexto as contexto_cuota
-
-        contexto = contexto_cuota(cuota, prestamo, cliente, date.today())
+    cuota, prestamo = _cuota_objetivo(db, cliente.id, cuota_id, uid)
+    fila, interna, meta_id = _resolver_objetivo_plantilla(
+        db,
+        usuario_id=uid,
+        meta_template_id=meta_template_id,
+        clave=clave,
+        plantilla_id=plantilla_id,
+    )
+    es_fija = es_meta_plantilla_fija(meta_id)
+    if simular:
+        if fila is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "La plantilla de Meta no está sincronizada localmente para "
+                    "el envío simulado."
+                ),
+            )
     else:
-        contexto = {
-            "cliente_nombre": cliente.nombre or "",
-            "cliente_documento": cliente.cedula or "",
-            "cliente_telefono": cliente.telefono or "",
-            "cliente_direccion": cliente.direccion or "",
-        }
-    from app.services.plantillas import _contexto_extendido
+        fila = _obtener_desde_meta(db, meta_id, uid)
 
-    contexto = _contexto_extendido(db, contexto)
+    estado_meta = (fila.status or "").upper()
+    if estado_meta != "APPROVED":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La plantilla '{fila.name}' no está habilitada en Meta "
+                f"(estado: {estado_meta or 'desconocido'})."
+            ),
+        )
+    nombre = str(fila.name or "").strip()
+    idioma = str(fila.language or "").strip()
+    if not nombre or not idioma:
+        raise HTTPException(
+            status_code=400,
+            detail="La plantilla de Meta no tiene nombre o idioma configurados.",
+        )
+    if es_fija:
+        esperada = _clave_fija_por_meta(meta_id)
+        if esperada and nombre != esperada:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"La plantilla de Meta '{nombre}' no coincide con la clave "
+                    f"predeterminada '{esperada}'."
+                ),
+            )
 
-    plantilla_id = _vinculo_de(db, fila.id, uid)
+    n_params, texto_body = _parametros_body(_componentes(fila))
+    contexto_envio = _contexto_envio(db, cliente, cuota, prestamo, contexto)
+
     if parametros is not None:
         valores = [str(p) for p in parametros]
         if len(valores) != n_params:
@@ -849,8 +1449,12 @@ def enviar_plantilla(
                     f"se recibieron {len(valores)}."
                 ),
             )
+    elif n_params == 0:
+        valores = []
     else:
-        orden = _orden_variables(db, fila, uid)
+        orden = _orden_variables(
+            db, fila, uid, interna.id if interna is not None else None
+        )
         if len(orden) != n_params:
             raise HTTPException(
                 status_code=400,
@@ -860,15 +1464,16 @@ def enviar_plantilla(
                     "'parametros' explícitos."
                 ),
             )
-        valores = [str(contexto.get(var, "") or "") for var in orden]
-    if any(not valor.strip() for valor in valores):
+        valores = [str(contexto_envio.get(var, "") or "") for var in orden]
+    if valores and any(not valor.strip() for valor in valores):
         raise HTTPException(
             status_code=400,
             detail="Faltan valores para completar los parámetros de la plantilla.",
         )
 
-    dedupe = (
-        f"plantilla_meta:{fila.meta_template_id or meta_template_id}:{cliente.id}:"
+    creds = _credenciales_envio(db, uid, es_fija, simular)
+    dedupe = dedupe_clave or (
+        f"plantilla_meta:{fila.meta_template_id or meta_id}:{cliente.id}:"
         f"{cuota.id if cuota else '-'}:{date.today().isoformat()}"
     )
     from app.services.eventos_mensajeria import _dedupe
@@ -895,14 +1500,47 @@ def enviar_plantilla(
         "to": telefono,
         "type": "template",
         "template": {
-            "name": fila.name,
-            "language": {"code": fila.language},
+            "name": nombre,
+            "language": {"code": idioma},
         },
     }
     if componentes_envio:
         payload["template"]["components"] = componentes_envio
 
     cuerpo_preview = _preview(texto_body, valores)
+    plantilla_tracking = (
+        interna.id if interna is not None else _vinculo_de(db, fila.id, uid)
+    )
+    asunto_tracking = asunto or f"Plantilla Meta: {nombre}"
+
+    if simular:
+        detalle = f"Envío simulado por proveedor piloto (plantilla {nombre})"
+        _registrar_intento_plantilla(
+            db,
+            fila=fila,
+            plantilla=interna,
+            telefono=telefono,
+            asunto=asunto_tracking,
+            cuerpo=cuerpo_preview,
+            estado="enviado",
+            motivo=detalle,
+            usuario_id=uid,
+            cliente_id=cliente.id,
+            dedupe_clave=dedupe,
+            respuesta_proveedor=json.dumps(
+                {"simulado": True, "payload": payload}, ensure_ascii=False
+            )[:2000],
+        )
+        return {
+            "estado": "enviado",
+            "motivo": None,
+            "modo": creds["modo"],
+            "destinatario": telefono,
+            "plantilla": nombre,
+            "meta_template_id": fila.meta_template_id,
+            "simulado": True,
+        }
+
     try:
         respuesta = _http(
             "POST",
@@ -915,47 +1553,45 @@ def enviar_plantilla(
         )
     except HTTPException as exc:
         detalle = str(exc.detail)
-        registrar_envio(
+        _registrar_intento_plantilla(
             db,
-            "whatsapp",
-            telefono,
-            f"Plantilla Meta: {fila.name}",
-            cuerpo_preview,
-            "fallido",
-            detalle[:255],
-            plantilla_id,
-            dedupe_clave=dedupe,
+            fila=fila,
+            plantilla=interna,
+            telefono=telefono,
+            asunto=asunto_tracking,
+            cuerpo=cuerpo_preview,
+            estado="fallido",
+            motivo=detalle[:255],
             usuario_id=uid,
             cliente_id=cliente.id,
+            dedupe_clave=dedupe,
             error_detalle=detalle[:4000],
-            meta_plantilla_id=fila.id,
         )
         return {
             "estado": "fallido",
             "motivo": detalle[:255],
             "modo": creds["modo"],
             "destinatario": telefono,
-            "plantilla": fila.name,
+            "plantilla": nombre,
             "meta_template_id": fila.meta_template_id,
         }
 
     mensajes = respuesta.get("messages") or [{}]
     wamid = mensajes[0].get("id")
-    registrar_envio(
+    _registrar_intento_plantilla(
         db,
-        "whatsapp",
-        telefono,
-        f"Plantilla Meta: {fila.name}",
-        cuerpo_preview,
-        "enviado",
-        None,
-        plantilla_id,
-        dedupe_clave=dedupe,
+        fila=fila,
+        plantilla=interna,
+        telefono=telefono,
+        asunto=asunto_tracking,
+        cuerpo=cuerpo_preview,
+        estado="enviado",
+        motivo=None,
         usuario_id=uid,
         cliente_id=cliente.id,
+        dedupe_clave=dedupe,
         respuesta_proveedor=json.dumps(respuesta, ensure_ascii=False)[:2000],
         whatsapp_message_id=wamid,
-        meta_plantilla_id=fila.id,
     )
     return {
         "estado": "enviado",
@@ -963,6 +1599,6 @@ def enviar_plantilla(
         "modo": creds["modo"],
         "destinatario": telefono,
         "whatsapp_message_id": wamid,
-        "plantilla": fila.name,
+        "plantilla": nombre,
         "meta_template_id": fila.meta_template_id,
     }

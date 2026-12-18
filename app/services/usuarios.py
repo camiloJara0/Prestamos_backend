@@ -79,8 +79,10 @@ def create_usuario(db: Session, usuario_in: UsuarioCreate, admin_id: int | None 
     if db_usuario.rol == "prestamista":
         try:
             from app.services.plantillas import sembrar_plantillas_base
+            from app.services.plantillas_meta import vincular_fijas_en_segundo_plano
 
             sembrar_plantillas_base(db, db_usuario.id)
+            vincular_fijas_en_segundo_plano([db_usuario.id])
         except Exception:  # noqa: BLE001 - el onboarding no debe romper el alta
             db.rollback()
 
@@ -156,6 +158,16 @@ def update_usuario(
 
     db.commit()
     db.refresh(db_usuario)
+
+    if db_usuario.rol == "prestamista" and cambios.get("rol", {}).get("despues") == "prestamista":
+        try:
+            from app.services.plantillas import sembrar_plantillas_base
+            from app.services.plantillas_meta import vincular_fijas_en_segundo_plano
+
+            sembrar_plantillas_base(db, db_usuario.id)
+            vincular_fijas_en_segundo_plano([db_usuario.id])
+        except Exception:  # noqa: BLE001
+            db.rollback()
 
     if cambios:
         _auditar(

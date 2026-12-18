@@ -11,9 +11,14 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.core.context import aplicar_filtro_usuario, usuario_actual_id
+from app.core.context import (
+    aplicar_filtro_usuario,
+    usuario_actual_id,
+    usuario_actual_rol,
+)
 from app.models.models import CredencialesWhatsApp, Cliente, EnvioMensaje, Usuario
 
 
@@ -209,7 +214,7 @@ def enviar_individual(
             detail="El cliente no tiene número telefónico registrado.",
         )
 
-    uid = usuario_actual_id.get()
+    uid = cliente.usuario_id or usuario_actual_id.get()
     contexto = _contexto_extendido(db, {
         "cliente_nombre": cliente.nombre or "",
         "cliente_documento": cliente.cedula or "",
@@ -351,27 +356,92 @@ def _clave_telefono(telefono: str) -> str:
     return digitos[-10:] if len(digitos) > 10 else digitos
 
 
-def conversaciones(db: Session, limit: int = 50) -> list[dict]:
-    """Hilos de WhatsApp agrupados por número, del más reciente al más viejo.
+def _ventana_hilo(db: Session, usuario_id: int | None, telefono: str) -> dict:
+    from app.services.plantillas_meta import estado_ventana_24h
 
-    Incluye salientes (enviado/entregado/leído/fallido) y entrantes
-    ('recibido'). Los mensajes ambiguos (usuario_id NULL) solo los ve admin.
-    """
+    return estado_ventana_24h(db, usuario_id, telefono)
+
+
+def _filtro_dueno_hilo(query, usuario_id: int | None, sin_dueno: bool):
+    if sin_dueno or usuario_id is None:
+        return query.filter(EnvioMensaje.usuario_id.is_(None))
+    return query.filter(EnvioMensaje.usuario_id == usuario_id)
+
+
+def _resolver_dueno_hilo(
+    db: Session,
+    telefono: str,
+    usuario_id: int | None = None,
+    sin_usuario: bool = False,
+) -> tuple[int | None, bool]:
+    """Devuelve (usuario_id, sin_dueno) del hilo según el rol autenticado."""
+    uid_ctx = usuario_actual_id.get()
+    rol = usuario_actual_rol.get()
+    clave = _clave_telefono(telefono)
+    if rol != "admin":
+        if uid_ctx is None:
+            raise HTTPException(status_code=401, detail="Sin usuario autenticado")
+        if usuario_id is not None and int(usuario_id) != int(uid_ctx):
+            raise HTTPException(status_code=403, detail="Conversación de otro usuario")
+        return uid_ctx, False
+    if sin_usuario:
+        return None, True
+    if usuario_id is not None:
+        return int(usuario_id), False
     filas = (
-        aplicar_filtro_usuario(db.query(EnvioMensaje), EnvioMensaje)
-        .filter(EnvioMensaje.canal == "whatsapp")
-        .order_by(EnvioMensaje.fecha.desc())
+        db.query(EnvioMensaje.usuario_id)
+        .filter(
+            EnvioMensaje.canal == "whatsapp",
+            EnvioMensaje.destinatario.like(f"%{clave}"),
+        )
+        .distinct()
+        .all()
+    )
+    duenos = {fila[0] for fila in filas}
+    if len(duenos) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "El número tiene conversaciones de varios usuarios; indique "
+                "usuario_id o sin_usuario."
+            ),
+        )
+    if len(duenos) == 1:
+        dueno = next(iter(duenos))
+        return dueno, dueno is None
+    return None, True
+
+
+def conversaciones(db: Session, limit: int = 50) -> list[dict]:
+    """Hilos de WhatsApp agrupados por (usuario_id, teléfono).
+
+    Un prestamista solo ve sus hilos; admin ve todos los hilos separados por
+    dueño (incluidos los ambiguos sin usuario_id). Cada resumen incluye
+    no_leidos y la ventana de 24 h de la conversación.
+    """
+    uid_ctx = usuario_actual_id.get()
+    rol = usuario_actual_rol.get()
+    query = db.query(EnvioMensaje).filter(EnvioMensaje.canal == "whatsapp")
+    if rol != "admin":
+        if uid_ctx is None:
+            return []
+        query = query.filter(EnvioMensaje.usuario_id == uid_ctx)
+    filas = (
+        query.order_by(EnvioMensaje.fecha.desc(), EnvioMensaje.id.desc())
         .limit(3000)
         .all()
     )
-    grupos: dict[str, dict] = {}
+    grupos: dict[tuple[int | None, str], dict] = {}
     for envio in filas:
         clave = _clave_telefono(envio.destinatario)
         if not clave:
             continue
-        grupo = grupos.get(clave)
+        llave = (envio.usuario_id, clave)
+        grupo = grupos.get(llave)
         if grupo is None:
             grupo = {
+                "usuario_id": envio.usuario_id,
+                "usuario_nombre": None,
                 "telefono": clave,
                 "cliente_id": None,
                 "cliente_nombre": None,
@@ -383,43 +453,65 @@ def conversaciones(db: Session, limit: int = 50) -> list[dict]:
                 ),
                 "total": 0,
                 "recibidos": 0,
+                "no_leidos": 0,
             }
-            grupos[clave] = grupo
+            grupos[llave] = grupo
         grupo["total"] += 1
         if envio.estado == "recibido":
             grupo["recibidos"] += 1
+            if envio.revisado is False:
+                grupo["no_leidos"] += 1
         if grupo["cliente_id"] is None and envio.cliente_id is not None:
             grupo["cliente_id"] = envio.cliente_id
 
     ids = {g["cliente_id"] for g in grupos.values() if g["cliente_id"] is not None}
-    if ids:
-        nombres = dict(
-            db.query(Cliente.id, Cliente.nombre).filter(Cliente.id.in_(ids)).all()
-        )
-        for grupo in grupos.values():
-            grupo["cliente_nombre"] = nombres.get(grupo["cliente_id"])
-
-    items = sorted(
-        grupos.values(), key=lambda g: g["ultima_fecha"], reverse=True
+    nombres = (
+        dict(db.query(Cliente.id, Cliente.nombre).filter(Cliente.id.in_(ids)).all())
+        if ids
+        else {}
     )
-    return [
-        {**grupo, "ultima_fecha": str(grupo["ultima_fecha"])}
-        for grupo in items[: max(1, min(limit, 200))]
-    ]
+    owner_ids = {
+        g["usuario_id"] for g in grupos.values() if g["usuario_id"] is not None
+    }
+    duenos = (
+        dict(db.query(Usuario.id, Usuario.nombre).filter(Usuario.id.in_(owner_ids)).all())
+        if owner_ids
+        else {}
+    )
+    items = sorted(
+        grupos.values(),
+        key=lambda g: (g["ultima_fecha"], g["usuario_id"] or 0),
+        reverse=True,
+    )
+    salida = []
+    for grupo in items[: max(1, min(limit, 200))]:
+        grupo["cliente_nombre"] = nombres.get(grupo["cliente_id"])
+        grupo["usuario_nombre"] = duenos.get(grupo["usuario_id"])
+        grupo["ultima_fecha"] = str(grupo["ultima_fecha"])
+        grupo["ventana_24h"] = _ventana_hilo(
+            db, grupo["usuario_id"], grupo["telefono"]
+        )
+        salida.append(grupo)
+    return salida
 
 
-def conversacion(db: Session, telefono: str, limit: int = 100) -> dict:
-    """Mensajes (entrantes y salientes) de un número, en orden cronológico."""
+def _detalle_hilo(
+    db: Session,
+    telefono: str,
+    usuario_id: int | None,
+    sin_dueno: bool,
+    limit: int = 100,
+) -> dict:
     clave = _clave_telefono(telefono)
     if not clave:
         raise HTTPException(status_code=400, detail="Teléfono inválido.")
+    query = db.query(EnvioMensaje).filter(
+        EnvioMensaje.canal == "whatsapp",
+        EnvioMensaje.destinatario.like(f"%{clave}"),
+    )
+    query = _filtro_dueno_hilo(query, usuario_id, sin_dueno)
     filas = (
-        aplicar_filtro_usuario(db.query(EnvioMensaje), EnvioMensaje)
-        .filter(
-            EnvioMensaje.canal == "whatsapp",
-            EnvioMensaje.destinatario.like(f"%{clave}"),
-        )
-        .order_by(EnvioMensaje.fecha.desc())
+        query.order_by(EnvioMensaje.fecha.desc(), EnvioMensaje.id.desc())
         .limit(max(1, min(limit, 500)))
         .all()
     )
@@ -429,17 +521,41 @@ def conversacion(db: Session, telefono: str, limit: int = 100) -> dict:
         if cliente_id
         else None
     )
+    no_leidos_q = db.query(func.count(EnvioMensaje.id)).filter(
+        EnvioMensaje.canal == "whatsapp",
+        EnvioMensaje.estado == "recibido",
+        EnvioMensaje.destinatario.like(f"%{clave}"),
+        or_(
+            EnvioMensaje.revisado.is_(False),
+            EnvioMensaje.revisado.is_(None),
+        ),
+    )
+    no_leidos_q = _filtro_dueno_hilo(no_leidos_q, usuario_id, sin_dueno)
+    no_leidos = int(no_leidos_q.scalar() or 0)
     return {
         "telefono": clave,
+        "usuario_id": None if sin_dueno else usuario_id,
         "cliente": (
-            {"id": cliente.id, "nombre": cliente.nombre} if cliente else None
+            {
+                "id": cliente.id,
+                "nombre": cliente.nombre,
+                "telefono": cliente.telefono,
+                "cedula": cliente.cedula,
+            }
+            if cliente
+            else None
         ),
+        "ventana_24h": _ventana_hilo(
+            db, None if sin_dueno else usuario_id, clave
+        ),
+        "no_leidos": no_leidos,
         "mensajes": [
             {
                 "id": e.id,
                 "fecha": str(e.fecha),
                 "direccion": "entrante" if e.estado == "recibido" else "saliente",
                 "estado": e.estado,
+                "revisado": bool(e.revisado),
                 "asunto": e.asunto,
                 "cuerpo": e.cuerpo,
                 "cliente_id": e.cliente_id,
@@ -450,3 +566,108 @@ def conversacion(db: Session, telefono: str, limit: int = 100) -> dict:
             for e in reversed(filas)
         ],
     }
+
+
+def conversacion(
+    db: Session,
+    telefono: str,
+    limit: int = 100,
+    usuario_id: int | None = None,
+    sin_usuario: bool = False,
+) -> dict:
+    """Mensajes (entrantes y salientes) de un hilo (usuario_id, teléfono)."""
+    clave = _clave_telefono(telefono)
+    if not clave:
+        raise HTTPException(status_code=400, detail="Teléfono inválido.")
+    dueno, sin_dueno = _resolver_dueno_hilo(
+        db, clave, usuario_id=usuario_id, sin_usuario=sin_usuario
+    )
+    return _detalle_hilo(db, clave, dueno, sin_dueno, limit=limit)
+
+
+def conversacion_por_cliente(
+    db: Session, cliente_id: int, limit: int = 100
+) -> dict:
+    """Hilo de WhatsApp del cliente (o hilo vacío si aún no hay historial)."""
+    uid_ctx = usuario_actual_id.get()
+    rol = usuario_actual_rol.get()
+    cliente = db.query(Cliente).filter(Cliente.id == cliente_id).first()
+    if not cliente or (rol != "admin" and cliente.usuario_id != uid_ctx):
+        raise HTTPException(status_code=404, detail="Cliente no encontrado.")
+    telefono = _clave_telefono(cliente.telefono or "")
+    if not telefono:
+        return {
+            "telefono": "",
+            "usuario_id": cliente.usuario_id,
+            "cliente": {
+                "id": cliente.id,
+                "nombre": cliente.nombre,
+                "telefono": cliente.telefono,
+                "cedula": cliente.cedula,
+            },
+            "ventana_24h": _ventana_hilo(db, cliente.usuario_id, ""),
+            "no_leidos": 0,
+            "mensajes": [],
+        }
+    sin_dueno = cliente.usuario_id is None
+    data = _detalle_hilo(
+        db, telefono, cliente.usuario_id, sin_dueno, limit=limit
+    )
+    data["cliente"] = {
+        "id": cliente.id,
+        "nombre": cliente.nombre,
+        "telefono": cliente.telefono,
+        "cedula": cliente.cedula,
+    }
+    return data
+
+
+def marcar_conversacion_leida(
+    db: Session,
+    telefono: str,
+    usuario_id: int | None = None,
+    sin_usuario: bool = False,
+) -> dict:
+    clave = _clave_telefono(telefono)
+    if not clave:
+        raise HTTPException(status_code=400, detail="Teléfono inválido.")
+    dueno, sin_dueno = _resolver_dueno_hilo(
+        db, clave, usuario_id=usuario_id, sin_usuario=sin_usuario
+    )
+    query = db.query(EnvioMensaje).filter(
+        EnvioMensaje.canal == "whatsapp",
+        EnvioMensaje.estado == "recibido",
+        EnvioMensaje.destinatario.like(f"%{clave}"),
+        or_(
+            EnvioMensaje.revisado.is_(False),
+            EnvioMensaje.revisado.is_(None),
+        ),
+    )
+    query = _filtro_dueno_hilo(query, dueno, sin_dueno)
+    actualizados = query.update(
+        {EnvioMensaje.revisado: True}, synchronize_session=False
+    )
+    db.commit()
+    return {
+        "telefono": clave,
+        "usuario_id": None if sin_dueno else dueno,
+        "actualizados": int(actualizados or 0),
+    }
+
+
+def total_no_leidos(db: Session) -> int:
+    uid_ctx = usuario_actual_id.get()
+    rol = usuario_actual_rol.get()
+    query = db.query(func.count(EnvioMensaje.id)).filter(
+        EnvioMensaje.canal == "whatsapp",
+        EnvioMensaje.estado == "recibido",
+        or_(
+            EnvioMensaje.revisado.is_(False),
+            EnvioMensaje.revisado.is_(None),
+        ),
+    )
+    if rol != "admin":
+        if uid_ctx is None:
+            return 0
+        query = query.filter(EnvioMensaje.usuario_id == uid_ctx)
+    return int(query.scalar() or 0)

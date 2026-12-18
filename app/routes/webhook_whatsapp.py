@@ -19,12 +19,18 @@ import hmac
 import json
 import logging
 import os
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import or_
 
 from app.db.database import SessionLocal
-from app.models.models import Cliente, EnvioMensaje, EventoWebhookWhatsApp
+from app.models.models import (
+    Cliente,
+    CredencialesWhatsApp,
+    EnvioMensaje,
+    EventoWebhookWhatsApp,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,26 @@ MAPA_ESTADOS = {
 }
 # Avance monotónico de estados (evita retroceder leido→entregado).
 ORDEN_ESTADOS = {"enviado": 1, "entregado": 2, "leido": 3}
+
+
+def _ahora_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _fecha_meta(evento: dict) -> datetime:
+    """Convierte el timestamp de Meta (Unix segundos) a UTC naive local."""
+    try:
+        valor = evento.get("timestamp")
+        if valor is None:
+            return _ahora_utc()
+        ts = int(str(valor))
+        if ts > 10_000_000_000:
+            ts //= 1000
+        if ts <= 0:
+            return _ahora_utc()
+        return datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
+    except Exception:  # noqa: BLE001 - timestamp inválido no rompe el webhook
+        return _ahora_utc()
 
 
 @router.get("/whatsapp")
@@ -92,12 +118,19 @@ async def recibir_eventos(request: Request):
 
 
 def _guardar_evento(
-    db, tipo: str, message_id, estado, payload, firma_valida: bool = True
+    db,
+    tipo: str,
+    message_id,
+    estado,
+    payload,
+    firma_valida: bool = True,
+    fecha: datetime | None = None,
 ) -> None:
     """Guarda en la bitácora cruda lo que envió Meta (para diagnóstico)."""
     try:
         db.add(
             EventoWebhookWhatsApp(
+                fecha=fecha or _ahora_utc(),
                 tipo=tipo,
                 message_id=str(message_id) if message_id else None,
                 estado=str(estado) if estado else None,
@@ -124,18 +157,33 @@ def _procesar(payload: dict, db=None, firma_valida: bool = True) -> None:
         for entry in payload.get("entry") or []:
             for change in entry.get("changes") or []:
                 value = change.get("value") or {}
+                phone_number_id = (value.get("metadata") or {}).get(
+                    "phone_number_id"
+                )
                 for estado in value.get("statuses") or []:
                     eventos += 1
                     _guardar_evento(
-                        db, "status", estado.get("id"), estado.get("status"), estado
+                        db,
+                        "status",
+                        estado.get("id"),
+                        estado.get("status"),
+                        estado,
+                        fecha=_fecha_meta(estado),
                     )
                     _registrar_estado(db, estado)
                 for mensaje in value.get("messages") or []:
                     eventos += 1
                     _guardar_evento(
-                        db, "message", mensaje.get("id"), "recibido", mensaje
+                        db,
+                        "message",
+                        mensaje.get("id"),
+                        "recibido",
+                        mensaje,
+                        fecha=_fecha_meta(mensaje),
                     )
-                    _registrar_recibido(db, mensaje)
+                    _registrar_recibido(
+                        db, mensaje, phone_number_id=phone_number_id
+                    )
         if eventos == 0:
             _guardar_evento(db, "otro", None, None, payload)
     except Exception:  # noqa: BLE001 - el webhook nunca rompe el servicio
@@ -160,7 +208,8 @@ def _registrar_estado(db, evento: dict) -> None:
     if not fila:
         logger.warning(
             "[WEBHOOK] Estado %s para %s sin EnvioMensaje asociado",
-            nuevo, message_id,
+            nuevo,
+            message_id,
         )
         return
 
@@ -187,6 +236,32 @@ def _normalizar_telefono(telefono: str) -> str:
     return digitos[-10:] if len(digitos) > 10 else digitos
 
 
+def _clientes_por_telefono(db, telefono: str) -> list[Cliente]:
+    nacional = _normalizar_telefono(telefono)
+    if not nacional:
+        return []
+    variantes = {nacional, f"57{nacional}", f"+57{nacional}"}
+    sufijo = nacional[-4:]
+    candidatos = (
+        db.query(Cliente)
+        .filter(
+            or_(
+                Cliente.telefono.in_(variantes),
+                Cliente.telefono.like(f"%{nacional}"),
+                Cliente.telefono.like(f"%{sufijo}"),
+            )
+        )
+        .all()
+    )
+    return list(
+        {
+            c.id: c
+            for c in candidatos
+            if _normalizar_telefono(c.telefono or "") == nacional
+        }.values()
+    )
+
+
 def _cliente_por_telefono(db, telefono: str):
     """Resuelve el cliente dueño del número.
 
@@ -196,64 +271,244 @@ def _cliente_por_telefono(db, telefono: str):
     nacional = _normalizar_telefono(telefono)
     if not nacional:
         return None, "sin telefono"
-    variantes = {nacional, f"57{nacional}", f"+57{nacional}"}
-    candidatos = (
-        db.query(Cliente)
-        .filter(
-            or_(
-                Cliente.telefono.in_(variantes),
-                Cliente.telefono.like(f"%{nacional}"),
-            )
-        )
-        .all()
-    )
-    unicos = {c.id: c for c in candidatos}
+    unicos = _clientes_por_telefono(db, telefono)
     if len(unicos) == 1:
-        return next(iter(unicos.values())), None
+        return unicos[0], None
     if len(unicos) > 1:
         return None, "ambiguo"
     return None, "desconocido"
 
 
-def _registrar_recibido(db, mensaje: dict) -> None:
+def _resolver_dueno_entrante(
+    db,
+    remitente: str,
+    phone_number_id,
+    previo_citado: EnvioMensaje | None,
+) -> tuple[Cliente | None, int | None, str]:
+    """Resuelve cliente y dueño del mensaje entrante de forma segura.
+
+    Prioridad:
+      1. Mensaje citado (`context.id`) → dueño/cliente de la fila previa.
+      2. `metadata.phone_number_id` → dueño de las credenciales que lo usan.
+      3. Cliente único por teléfono normalizado.
+      4. Hilo saliente previo para desempatar entre varios clientes.
+      5. Si persiste la ambigüedad entre prestamistas: dueño NULL (solo admin).
+    Nunca asigna un cliente de otro prestamista por coincidencia de teléfono.
+    """
+    nacional = _normalizar_telefono(remitente)
+    if not nacional:
+        return None, None, "sin telefono"
+
+    if previo_citado is not None:
+        cliente_ctx = (
+            db.query(Cliente)
+            .filter(Cliente.id == previo_citado.cliente_id)
+            .first()
+            if previo_citado.cliente_id
+            else None
+        )
+        if cliente_ctx is not None or previo_citado.usuario_id is not None:
+            dueno = previo_citado.usuario_id
+            if dueno is None and cliente_ctx is not None:
+                dueno = cliente_ctx.usuario_id
+            return cliente_ctx, dueno, "contexto"
+
+    dueno_por_numero = None
+    numero_meta = str(phone_number_id or "").strip()
+    if numero_meta:
+        credenciales = (
+            db.query(CredencialesWhatsApp)
+            .filter(CredencialesWhatsApp.phone_number_id == numero_meta)
+            .all()
+        )
+        duenos = {
+            c.usuario_id for c in credenciales if c.usuario_id is not None
+        }
+        if len(duenos) == 1:
+            dueno_por_numero = next(iter(duenos))
+
+    todos = _clientes_por_telefono(db, remitente)
+
+    if dueno_por_numero is not None:
+        candidatos = [c for c in todos if c.usuario_id == dueno_por_numero]
+        if len(candidatos) == 1:
+            return candidatos[0], dueno_por_numero, "phone_number_id"
+        if len(candidatos) > 1:
+            return None, dueno_por_numero, "ambiguo_cliente"
+        return None, dueno_por_numero, "phone_number_id"
+
+    dueno_citado = previo_citado.usuario_id if previo_citado is not None else None
+    if dueno_citado is not None:
+        candidatos = [c for c in todos if c.usuario_id == dueno_citado]
+        if len(candidatos) == 1:
+            return candidatos[0], dueno_citado, "contexto"
+        return None, dueno_citado, "contexto"
+
+    if len(todos) == 1:
+        cliente = todos[0]
+        return cliente, cliente.usuario_id, "cliente_unico"
+
+    if len(todos) > 1:
+        previos = (
+            db.query(EnvioMensaje)
+            .filter(
+                EnvioMensaje.canal == "whatsapp",
+                EnvioMensaje.estado.in_(("enviado", "entregado", "leido")),
+                EnvioMensaje.destinatario.like(f"%{nacional}"),
+                EnvioMensaje.cliente_id.isnot(None),
+            )
+            .order_by(EnvioMensaje.fecha.desc(), EnvioMensaje.id.desc())
+            .limit(5)
+            .all()
+        )
+        por_id = {c.id: c for c in todos}
+        for previo in previos:
+            cliente = por_id.get(previo.cliente_id)
+            if cliente is not None:
+                dueno = previo.usuario_id
+                if dueno is None:
+                    dueno = cliente.usuario_id
+                return cliente, dueno, "hilo_previo"
+        return None, None, "ambiguo"
+
+    return None, None, "desconocido"
+
+
+def _ubicar_previo_citado(db, mensaje: dict) -> EnvioMensaje | None:
+    respondido = (mensaje.get("context") or {}).get("id")
+    if not respondido:
+        return None
+    return (
+        db.query(EnvioMensaje)
+        .filter(EnvioMensaje.whatsapp_message_id == str(respondido))
+        .first()
+    )
+
+
+def _extraer_contenido(mensaje: dict) -> tuple[str, str]:
+    """Extrae texto legible del mensaje entrante según su tipo Meta."""
+    tipo = str(mensaje.get("type") or "text").strip().lower() or "text"
+    contenido = mensaje.get(tipo)
+
+    if tipo == "text":
+        if isinstance(contenido, dict):
+            return str(contenido.get("body") or ""), tipo
+        return str(contenido or ""), tipo
+
+    if tipo == "button":
+        if isinstance(contenido, dict):
+            texto = contenido.get("text") or contenido.get("payload") or ""
+            return str(texto), tipo
+        return str(contenido or ""), tipo
+
+    if tipo == "interactive":
+        if isinstance(contenido, dict):
+            for clave in ("button_reply", "list_reply"):
+                submensaje = contenido.get(clave)
+                if isinstance(submensaje, dict):
+                    titulo = submensaje.get("title") or submensaje.get("id") or ""
+                    if titulo:
+                        return str(titulo), tipo
+            respuesta = contenido.get("nfm_reply")
+            if isinstance(respuesta, dict):
+                return str(respuesta.get("response_json") or "Formulario"), tipo
+        return "[Mensaje interactivo]", tipo
+
+    if tipo in ("image", "video", "audio", "document", "sticker"):
+        etiquetas = {
+            "image": "Imagen",
+            "video": "Video",
+            "audio": "Audio",
+            "document": "Documento",
+            "sticker": "Sticker",
+        }
+        caption = ""
+        if isinstance(contenido, dict):
+            caption = str(contenido.get("caption") or "")
+            if tipo == "document":
+                nombre = str(contenido.get("filename") or "")
+                if nombre:
+                    caption = f"{nombre} - {caption}" if caption else nombre
+        etiqueta = etiquetas[tipo]
+        return f"[{etiqueta}] {caption}".strip(), tipo
+
+    if tipo == "location":
+        if isinstance(contenido, dict):
+            nombre = str(contenido.get("name") or "")
+            direccion = str(contenido.get("address") or "")
+            lat = contenido.get("latitude")
+            lon = contenido.get("longitude")
+            coordenadas = (
+                f"{lat},{lon}" if lat is not None and lon is not None else ""
+            )
+            partes = [p for p in (nombre, coordenadas, direccion) if p]
+            return f"[Ubicación] {' - '.join(partes)}".strip(), tipo
+        return "[Ubicación]", tipo
+
+    if tipo == "contacts":
+        if isinstance(contenido, list) and contenido:
+            primero = contenido[0] if isinstance(contenido[0], dict) else {}
+            nombre = str((primero.get("name") or {}).get("formatted_name") or "")
+            return f"[Contacto] {nombre}".strip(), tipo
+        return "[Contacto]", tipo
+
+    if tipo == "reaction":
+        emoji = ""
+        if isinstance(contenido, dict):
+            emoji = str(contenido.get("emoji") or "")
+        return f"[Reacción] {emoji}".strip(), tipo
+
+    if tipo == "system":
+        return "[Evento del sistema]", tipo
+
+    if isinstance(contenido, dict):
+        texto = (
+            contenido.get("body")
+            or contenido.get("text")
+            or contenido.get("caption")
+        )
+        if texto:
+            return str(texto), tipo
+
+    if contenido is not None:
+        return f"[Mensaje {tipo}] {contenido}"[:2000], tipo
+    return f"[Mensaje {tipo}]", tipo
+
+
+def _registrar_recibido(
+    db, mensaje: dict, phone_number_id=None
+) -> None:
     """Registra la respuesta entrante del cliente (estado 'recibido').
 
-    Vincula el mensaje al cliente/prestamista cuando el teléfono es
-    inequívoco, marca el mensaje respondido (`responde_a_id`) y notifica al
-    prestamista para que la vea en la app.
+    Deduplica por `message_id`, usa el timestamp de Meta, interpreta
+    texto/botones/interactivos/media y resuelve dueño sin cruzar prestamistas.
     """
     message_id = mensaje.get("id")
     if message_id:
         existente = (
             db.query(EnvioMensaje)
-            .filter(EnvioMensaje.whatsapp_message_id == message_id)
+            .filter(EnvioMensaje.whatsapp_message_id == str(message_id))
             .first()
         )
         if existente:
             return
 
-    tipo = str(mensaje.get("type") or "text")
-    contenido = mensaje.get(tipo)
-    texto = ""
-    if isinstance(contenido, dict):
-        texto = str(contenido.get("body") or "")
-
+    tipo = str(mensaje.get("type") or "text").strip().lower() or "text"
+    texto, tipo = _extraer_contenido(mensaje)
+    texto = (texto or "").strip()[:4000]
     remitente = str(mensaje.get("from") or "")
-    cliente, motivo_resolucion = _cliente_por_telefono(db, remitente)
     nacional = _normalizar_telefono(remitente)
+    fecha = _fecha_meta(mensaje)
 
-    # Hilo: mensaje citado explícitamente o el último saliente al número.
-    responde_a_id = None
-    respondido = (mensaje.get("context") or {}).get("id")
-    if respondido:
-        previo = (
-            db.query(EnvioMensaje)
-            .filter(EnvioMensaje.whatsapp_message_id == respondido)
-            .first()
-        )
-        if previo:
-            responde_a_id = previo.id
-    if responde_a_id is None and nacional:
+    previo_citado = _ubicar_previo_citado(db, mensaje)
+    cliente, dueno_id, motivo_resolucion = _resolver_dueno_entrante(
+        db, remitente, phone_number_id, previo_citado
+    )
+
+    responde_a_id = previo_citado.id if previo_citado is not None else None
+    if responde_a_id is None and nacional and (
+        cliente is not None or dueno_id is not None
+    ):
         query_previo = db.query(EnvioMensaje).filter(
             EnvioMensaje.canal == "whatsapp",
             EnvioMensaje.estado.in_(("enviado", "entregado", "leido")),
@@ -263,12 +518,26 @@ def _registrar_recibido(db, mensaje: dict) -> None:
             query_previo = query_previo.filter(
                 EnvioMensaje.cliente_id == cliente.id
             )
-        previo = query_previo.order_by(EnvioMensaje.fecha.desc()).first()
-        if previo:
+        elif dueno_id is not None:
+            query_previo = query_previo.filter(
+                EnvioMensaje.usuario_id == dueno_id
+            )
+        previo = query_previo.order_by(
+            EnvioMensaje.fecha.desc(), EnvioMensaje.id.desc()
+        ).first()
+        if previo is not None:
             responde_a_id = previo.id
 
     motivos = {
+        "contexto": "Mensaje entrante en respuesta a conversación previa",
+        "phone_number_id": "Mensaje entrante identificado por número de WhatsApp",
+        "cliente_unico": "Mensaje entrante de cliente registrado",
+        "hilo_previo": "Mensaje entrante asociado al hilo previo",
         "ambiguo": "Mensaje entrante ambiguo: varios clientes comparten el teléfono",
+        "ambiguo_cliente": (
+            "Mensaje entrante con dueño identificado; varios clientes "
+            "comparten el teléfono"
+        ),
         "desconocido": "Mensaje entrante de número no registrado",
         "sin telefono": "Mensaje entrante sin teléfono",
     }
@@ -276,39 +545,45 @@ def _registrar_recibido(db, mensaje: dict) -> None:
         motivo_resolucion, "Mensaje entrante vía webhook de WhatsApp"
     )
 
-    db.add(
-        EnvioMensaje(
-            canal="whatsapp",
-            destinatario=remitente,
-            asunto="Respuesta de cliente" if cliente else "Mensaje entrante",
-            cuerpo=texto,
-            estado="recibido",
-            motivo=motivo,
-            plantilla_id=None,
-            whatsapp_message_id=message_id,
-            respuesta_proveedor=json.dumps(mensaje, ensure_ascii=False)[:2000],
-            cliente_id=cliente.id if cliente else None,
-            usuario_id=cliente.usuario_id if cliente else None,
-            responde_a_id=responde_a_id,
-        )
+    envio = EnvioMensaje(
+        canal="whatsapp",
+        destinatario=remitente,
+        asunto="Respuesta de cliente" if cliente else "Mensaje entrante",
+        cuerpo=texto,
+        estado="recibido",
+        revisado=False,
+        motivo=motivo,
+        plantilla_id=None,
+        whatsapp_message_id=str(message_id) if message_id else None,
+        respuesta_proveedor=json.dumps(mensaje, ensure_ascii=False)[:2000],
+        cliente_id=cliente.id if cliente else None,
+        usuario_id=dueno_id,
+        responde_a_id=responde_a_id,
+        fecha=fecha,
     )
+    db.add(envio)
     db.commit()
     logger.info(
-        "[WEBHOOK] Mensaje recibido de %s (cliente %s, motivo %s)",
+        "[WEBHOOK] Mensaje recibido de %s (cliente %s, dueño %s, motivo %s)",
         remitente,
         cliente.id if cliente else "-",
+        dueno_id if dueno_id is not None else "-",
         motivo_resolucion or "ok",
     )
 
-    if cliente and cliente.usuario_id:
+    dueno_notificacion = dueno_id
+    if dueno_notificacion is None and cliente is not None:
+        dueno_notificacion = cliente.usuario_id
+    if dueno_notificacion is not None:
         try:
             from app.services.notificacion import registrar_notificacion
 
+            nombre_visible = cliente.nombre if cliente else remitente
             registrar_notificacion(
                 db,
-                usuario_id=cliente.usuario_id,
+                usuario_id=dueno_notificacion,
                 titulo="Nuevo mensaje de WhatsApp",
-                mensaje=f"{cliente.nombre}: {(texto or tipo)[:200]}",
+                mensaje=f"{nombre_visible}: {(texto or tipo)[:200]}",
                 url="/notificaciones",
                 tipo="whatsapp",
             )

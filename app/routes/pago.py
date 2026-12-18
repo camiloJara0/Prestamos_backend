@@ -302,6 +302,12 @@ def _enviar_comprobante_whatsapp(db: Session, pago_registro: Pago, current_user:
         documento=pdf.getvalue(),
         nombre_archivo=f"Comprobante_{pago_registro.referencia_recibo}.pdf",
         asunto=asunto,
+        usuario_id=(
+            (prestamo.usuario_id if prestamo else None)
+            or (cliente.usuario_id if cliente else None)
+            or current_user.get("id")
+        ),
+        cliente_id=cliente.id,
     )
 
     from app.services.auditoria import registrar_auditoria
