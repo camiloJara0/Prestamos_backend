@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.security import (
     create_access_token,
     create_refresh_token,
+    decode_token,
     get_password_hash,
     verify_password,
 )
@@ -184,9 +185,12 @@ def _limitar_sesiones(db: Session, usuario_id: int, sesiones_maximas: int = 5) -
 
 
 def refrescar_token(db: Session, refresh_token: str) -> dict:
+    # Bloquea la fila para que dos refresh simultáneos (varias pestañas o
+    # peticiones en paralelo) no generen tokens distintos e invaliden el otro.
     db_token = (
         db.query(Token)
         .filter(Token.refresh_token == refresh_token, Token.activo == 1)
+        .with_for_update()
         .first()
     )
 
@@ -202,6 +206,21 @@ def refrescar_token(db: Session, refresh_token: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Usuario inactivo o no encontrado.",
         )
+
+    # Si otro refresh ya generó un access token vigente, reutilizarlo es
+    # idempotente y evita invalidar el token que otra pestaña está usando.
+    access_actual = (db_token.access_token or "").strip()
+    if access_actual:
+        try:
+            payload_actual = decode_token(access_actual)
+            exp = payload_actual.get("exp")
+            margen = datetime.now(timezone.utc).timestamp() + 30
+            if exp is None or float(exp) > margen:
+                db_token.ultimo_uso_at = datetime.utcnow()
+                db.commit()
+                return {"access_token": access_actual, "token_type": "bearer"}
+        except Exception:  # noqa: BLE001 - token vencido/corrupto: se regenera
+            pass
 
     data_token = {
         "sub": usuario.email,

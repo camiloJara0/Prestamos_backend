@@ -579,12 +579,17 @@ def _registrar_recibido(
             from app.services.notificacion import registrar_notificacion
 
             nombre_visible = cliente.nombre if cliente else remitente
+            url_notificacion = (
+                f"/notificaciones?tab=conversaciones&cliente={cliente.id}"
+                if cliente
+                else "/notificaciones?tab=conversaciones"
+            )
             registrar_notificacion(
                 db,
                 usuario_id=dueno_notificacion,
                 titulo="Nuevo mensaje de WhatsApp",
                 mensaje=f"{nombre_visible}: {(texto or tipo)[:200]}",
-                url="/notificaciones",
+                url=url_notificacion,
                 tipo="whatsapp",
             )
         except Exception:  # noqa: BLE001 - la notificación nunca rompe el webhook
