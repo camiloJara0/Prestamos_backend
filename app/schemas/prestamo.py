@@ -91,8 +91,81 @@ class RenovacionCreate(BaseModel):
     abono: Optional[float] = 0.0
     fecha_renovacion: date
     observaciones: Optional[str] = None
+    # Capital total del nuevo préstamo (incluye el capital pendiente que se renueva).
+    # Si se omite, se renueva únicamente el capital pendiente.
+    monto_nuevo: Optional[float] = None
     # T4.3: requerida cuando la política de renovación pide aprobación manual.
     aprobada: bool = False
+
+
+class CuotaProyeccionOut(BaseModel):
+    numero_cuota: int
+    fecha_vencimiento: date
+    valor_cuota: float
+    capital: float
+    interes: float
+    mora: float = 0.0
+    estado: str = "pendiente"
+    saldo: Optional[float] = None
+    aplicado: Optional[float] = None
+    nota: Optional[str] = None
+
+
+class RenovacionPreviewOut(BaseModel):
+    prestamo_id: int
+    saldo_pendiente_actual: float
+    capital_pendiente: float
+    interes_pendiente: float
+    mora_pendiente: float
+    total_pendiente: float
+    abono: float
+    abono_aplicado_mora: float
+    abono_aplicado_interes: float
+    abono_aplicado_capital: float
+    capital_absorbido: float
+    capital_adicional: float
+    monto_nuevo: float
+    porcentaje_interes: float
+    numero_cuotas: int
+    fecha_renovacion: date
+    interes_anterior: float
+    interes_nuevo: float
+    interes_total: float
+    monto_total: float
+    valor_cuota: float
+    capital_requerido: float
+    capital_disponible: float
+    capital_suficiente: bool
+    cuotas: list[CuotaProyeccionOut]
+
+
+class ReestructuracionPreviewOut(BaseModel):
+    prestamo_id: int
+    saldo_anterior: float
+    residuales: float
+    base: float
+    interes_nuevo: float
+    plan_total: float
+    numero_cuotas: int
+    porcentaje_interes: float
+    valor_cuota: float
+    fecha_inicio: date
+    cuotas_reemplazadas: int
+    cuotas: list[CuotaProyeccionOut]
+
+
+class AjusteCapitalPreviewOut(BaseModel):
+    prestamo_id: int
+    capital_anterior: float
+    nuevo_capital: float
+    interes_total: float
+    monto_total: float
+    valor_cuota: float
+    saldo_pendiente: float
+    capital_requerido: float
+    capital_disponible: float
+    capital_suficiente: bool
+    cuotas: list[CuotaProyeccionOut]
 
 class PrestamoPerdidoOut(BaseModel):
     id: int

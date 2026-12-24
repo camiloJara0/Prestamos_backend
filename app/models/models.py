@@ -19,6 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import configure_mappers, relationship
 
 from app.models.base import Base
+from app.utils.frecuencia import parsear_dias_cobro, serializar_dias_cobro
 
 
 def generar_referencia():
@@ -64,11 +65,20 @@ class TipoPrestamo(Base):
     max_cuotas = Column(Integer)
     # RF-076: periodicidad de cobro de las cuotas del préstamo
     intervalo_pago = Column(
-        Enum("mensual", "quincenal", "bimestral", "personalizado", name="intervalo_pago"),
+        Enum("mensual", "quincenal", "bimestral", "personalizado", "dias_fijos", name="intervalo_pago"),
         default="mensual",
         nullable=False,
     )
     intervalo_dias = Column(Integer, nullable=True)  # solo si intervalo_pago = "personalizado"
+    _dias_cobro = Column("dias_cobro", Text, nullable=True)  # JSON: [15, 30] si intervalo_pago = "dias_fijos"
+
+    @property
+    def dias_cobro(self) -> Optional[list[int]]:
+        return parsear_dias_cobro(self._dias_cobro)
+
+    @dias_cobro.setter
+    def dias_cobro(self, valor) -> None:
+        self._dias_cobro = serializar_dias_cobro(valor)
     # Cómo se aplica el interés de este tipo: "mensual" cobra el % por cada mes
     # calendario; "por_pago" cobra el % por cada cuota/pago (ej. quincenal = 2%
     # por quincena). Ver services/prestamo.calcular_interes_total.
@@ -429,6 +439,13 @@ class PrestamoRenovacion(Base):
     prestamo_nuevo_id = Column(Integer, ForeignKey("prestamos.id"))
     fecha = Column(Date)
     observaciones = Column(Text)
+    # Desglose de la renovación: saldo anterior absorbido y condiciones nuevas.
+    capital_anterior = Column(Float, nullable=True)
+    interes_anterior = Column(Float, nullable=True)
+    mora_anterior = Column(Float, nullable=True)
+    abono = Column(Float, nullable=True)
+    monto_nuevo = Column(Float, nullable=True)
+    interes_nuevo = Column(Float, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -725,6 +742,8 @@ class PlantillaMensaje(Base):
     asunto = Column(String(200), nullable=True)
     cuerpo = Column(Text, nullable=False)
     activa = Column(Boolean, default=True)
+    # Adjunto que acompaña al mensaje: NULL/"ninguno" o "comprobante_pago" (PDF).
+    adjunto = Column(String(30), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

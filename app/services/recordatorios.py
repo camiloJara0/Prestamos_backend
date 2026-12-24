@@ -64,12 +64,18 @@ def _consulta(db: Session, tipo: str, dias: int):
     )
 
     if tipo == "proximos":
-        fecha_limite = hoy + timedelta(days=dias)
-        query = query.filter(
-            PrestamoCuota.estado.in_(("pendiente", "vencido", "parcial", "prorrogada")),
-            PrestamoCuota.fecha_vencimiento >= hoy - timedelta(days=gracia),
-            PrestamoCuota.fecha_vencimiento <= fecha_limite,
-        )
+        if dias <= 0:
+            query = query.filter(
+                PrestamoCuota.estado.in_(("pendiente", "vencido", "parcial", "prorrogada")),
+                PrestamoCuota.fecha_vencimiento == hoy,
+            )
+        else:
+            fecha_limite = hoy + timedelta(days=dias)
+            query = query.filter(
+                PrestamoCuota.estado.in_(("pendiente", "vencido", "parcial", "prorrogada")),
+                PrestamoCuota.fecha_vencimiento >= hoy - timedelta(days=gracia),
+                PrestamoCuota.fecha_vencimiento <= fecha_limite,
+            )
     else:
         query = query.filter(
             PrestamoCuota.estado.in_(("vencido", "parcial", "prorrogada")),

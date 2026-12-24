@@ -313,6 +313,7 @@ def _crear_cuota_final(
         1,
         getattr(tipo, "intervalo_pago", None),
         getattr(tipo, "intervalo_dias", None),
+        getattr(tipo, "dias_cobro", None),
     )
 
     nueva = PrestamoCuota(
@@ -483,6 +484,7 @@ def aplicar_politica(
                 periodos,
                 getattr(tipo, "intervalo_pago", None),
                 getattr(tipo, "intervalo_dias", None),
+                getattr(tipo, "dias_cobro", None),
             )
             detalle["cuotas_afectadas"].append({
                 "id": c.id,

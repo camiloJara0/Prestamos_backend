@@ -10,6 +10,7 @@ from app.utils.dinero import a_decimal, a_float
 
 from sqlalchemy.orm import Session, selectinload
 from fastapi import HTTPException
+from calendar import monthrange
 from datetime import date, timedelta
 from dateutil.relativedelta import relativedelta
 from sqlalchemy import or_, func
@@ -18,6 +19,7 @@ from app.models.models import Prestamo, PrestamoCuota, MovimientoCapital, Capita
 from app.schemas.prestamo import PrestamoCreate
 from app.services.capital import get_or_create_capital
 from app.core.context import aplicar_filtro_usuario, usuario_actual_id
+from app.utils.frecuencia import parsear_dias_cobro
 from app.utils.pagination import paginate
 
 logger = logging.getLogger(__name__)
@@ -110,11 +112,42 @@ def generar_referencia_unica_cuota(prestamo_id: int, numero_cuota: int) -> str:
     return f"REF-P{prestamo_id}C{numero_cuota}-{hash_aleatorio}"
 
 
+def fecha_dia_fijo_mes(
+    fecha_base: date,
+    numero_cuota: int,
+    dias_cobro,
+) -> date:
+    """Enésima fecha de cobro en los días fijos del mes posteriores a fecha_base."""
+    dias = parsear_dias_cobro(dias_cobro) or [30]
+    if numero_cuota <= 0:
+        return fecha_base
+    anio, mes = fecha_base.year, fecha_base.month
+    anterior: date | None = None
+    contador = 0
+    while True:
+        ultimo_dia = monthrange(anio, mes)[1]
+        for dia in dias:
+            actual = date(anio, mes, min(dia, ultimo_dia))
+            if actual <= fecha_base:
+                continue
+            if anterior is not None and actual <= anterior:
+                continue
+            contador += 1
+            anterior = actual
+            if contador == numero_cuota:
+                return actual
+        mes += 1
+        if mes > 12:
+            mes = 1
+            anio += 1
+
+
 def fecha_vencimiento_cuota(
     fecha_base: date,
     numero_cuota: int,
     intervalo_pago: str | None = "mensual",
     intervalo_dias: int | None = None,
+    dias_cobro=None,
 ) -> date:
     """RF-076: fecha de vencimiento de la cuota según el intervalo de cobro del tipo de préstamo."""
     intervalo = intervalo_pago or "mensual"
@@ -124,6 +157,8 @@ def fecha_vencimiento_cuota(
         return fecha_base + relativedelta(months=2 * numero_cuota)
     if intervalo == "personalizado":
         return fecha_base + timedelta(days=(intervalo_dias or 30) * numero_cuota)
+    if intervalo == "dias_fijos":
+        return fecha_dia_fijo_mes(fecha_base, numero_cuota, dias_cobro)
     return fecha_base + relativedelta(months=numero_cuota)
 
 
@@ -138,6 +173,9 @@ def dias_intervalo(tipo: TipoPrestamo | None) -> int:
         return 60
     if intervalo == "personalizado":
         return int(getattr(tipo, "intervalo_dias", None) or 30)
+    if intervalo == "dias_fijos":
+        dias = parsear_dias_cobro(getattr(tipo, "dias_cobro", None)) or [30]
+        return max(1, round(30 / len(dias)))
     return 30
 
 
@@ -202,7 +240,9 @@ def simular_prestamo(
     hoy = fecha or date.today()
     calendario = []
     for i in range(1, cuotas + 1):
-        fecha = fecha_vencimiento_cuota(hoy, i, tipo.intervalo_pago, tipo.intervalo_dias)
+        fecha = fecha_vencimiento_cuota(
+            hoy, i, tipo.intervalo_pago, tipo.intervalo_dias, tipo.dias_cobro
+        )
         val = (
             round(monto_total - (valor_cuota * (cuotas - 1)), 2)
             if i == cuotas
@@ -222,7 +262,7 @@ def simular_prestamo(
         "monto_total": monto_total,
         "valor_cuota": valor_cuota,
         "fecha_primera_cuota": calendario[0]["fecha_vencimiento"],
-        "frecuencia": etiqueta_frecuencia(tipo.intervalo_pago, tipo.intervalo_dias),
+        "frecuencia": etiqueta_frecuencia(tipo.intervalo_pago, tipo.intervalo_dias, tipo.dias_cobro),
         "calendario": calendario,
     }
 
@@ -252,7 +292,8 @@ def get_planes_publicos(db: Session, prestamista_id: int | None = None) -> list[
             "max_cuotas": t.max_cuotas,
             "intervalo_pago": t.intervalo_pago or "mensual",
             "intervalo_dias": t.intervalo_dias,
-            "frecuencia": etiqueta_frecuencia(t.intervalo_pago, t.intervalo_dias),
+            "dias_cobro": t.dias_cobro,
+            "frecuencia": etiqueta_frecuencia(t.intervalo_pago, t.intervalo_dias, t.dias_cobro),
         }
         for t in tipos
     ]
@@ -346,7 +387,8 @@ def crear_prestamo(db: Session, prestamo: PrestamoCreate, usuario_id: int, ip_ad
 
     for i in range(1, prestamo.numero_cuotas + 1):
         fecha_vencimiento = fecha_vencimiento_cuota(
-            fecha_base, i, tipo_prestamo.intervalo_pago, tipo_prestamo.intervalo_dias
+            fecha_base, i, tipo_prestamo.intervalo_pago, tipo_prestamo.intervalo_dias,
+            tipo_prestamo.dias_cobro,
         )
 
         if i == prestamo.numero_cuotas:
@@ -602,44 +644,276 @@ def _elegibilidad_renovacion(db: Session, prestamo_original: Prestamo, renovacio
         )
 
 
-def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None, ip_address: str | None = None):
-    # IDOR: solo préstamos propios (admin ve todos).
-    prestamo_original = aplicar_filtro_usuario(db.query(Prestamo), Prestamo).filter(Prestamo.id == prestamo_id).first()
+def _capital_disponible(db: Session, usuario_id: int | None) -> float:
+    fila = (
+        db.query(Capital)
+        .filter(Capital.usuario_id == usuario_id)
+        .first()
+        if usuario_id is not None
+        else db.query(Capital).first()
+    )
+    return float(fila.monto_total or 0.0) if fila is not None else 0.0
+
+
+def _desglose_renovacion(db: Session, prestamo: Prestamo) -> dict:
+    """Separa el saldo pendiente del préstamo en capital, interés y mora."""
+    from app.services.estados_cuota import ESTADOS_PENDIENTES
+    from app.services.pago import _abonos_cuota, resumen_deuda_prestamo
+
+    cuotas = (
+        db.query(PrestamoCuota)
+        .filter(
+            PrestamoCuota.prestamo_id == prestamo.id,
+            PrestamoCuota.estado.in_(ESTADOS_PENDIENTES),
+        )
+        .all()
+    )
+    capital = a_decimal(0)
+    interes = a_decimal(0)
+    for c in cuotas:
+        abonos = _abonos_cuota(db, c.id)
+        capital += a_decimal(c.capital or 0.0) - a_decimal(abonos.get("capital") or 0.0)
+        interes += a_decimal(c.interes or 0.0) - a_decimal(abonos.get("interes") or 0.0)
+    capital = max(capital, a_decimal(0))
+    interes = max(interes, a_decimal(0))
+    mora = a_decimal(0)
+    try:
+        resumen = resumen_deuda_prestamo(db, prestamo)
+        mora = a_decimal(resumen.get("mora_pendiente") or 0.0)
+    except Exception:  # noqa: BLE001
+        mora = a_decimal(0)
+    capital_f = _d(capital)
+    interes_f = _d(interes)
+    mora_f = _d(mora)
+    return {
+        "capital": capital_f,
+        "interes": interes_f,
+        "mora": mora_f,
+        "total": _d(a_decimal(capital_f) + a_decimal(interes_f) + a_decimal(mora_f)),
+        "saldo_pendiente": float(prestamo.saldo_pendiente or 0.0),
+        "cuotas_pendientes": len(cuotas),
+    }
+
+
+def _aplicar_abono_renovacion(abono: float, desglose: dict) -> dict:
+    restante = a_decimal(abono)
+
+    def _tomar(monto: float) -> float:
+        nonlocal restante
+        if restante <= a_decimal(0):
+            return 0.0
+        tomado = min(a_decimal(monto), restante)
+        restante -= tomado
+        return _d(tomado)
+
+    mora_pagada = _tomar(desglose["mora"])
+    interes_pagado = _tomar(desglose["interes"])
+    capital_pagado = _tomar(desglose["capital"])
+    mora_restante = _d(a_decimal(desglose["mora"]) - a_decimal(mora_pagada))
+    interes_restante = _d(a_decimal(desglose["interes"]) - a_decimal(interes_pagado))
+    capital_restante = _d(a_decimal(desglose["capital"]) - a_decimal(capital_pagado))
+    return {
+        "mora_pagada": mora_pagada,
+        "interes_pagado": interes_pagado,
+        "capital_pagado": capital_pagado,
+        "mora_restante": mora_restante,
+        "interes_restante": interes_restante,
+        "capital_restante": capital_restante,
+    }
+
+
+def _planificar_renovacion(db: Session, prestamo: Prestamo, datos, tipo_prestamo=None) -> dict:
+    desglose = _desglose_renovacion(db, prestamo)
+    if desglose["total"] <= 0.01:
+        raise HTTPException(
+            status_code=400, detail="El préstamo no tiene saldo pendiente para renovar"
+        )
+    abono = _d(a_decimal(datos.abono or 0.0))
+    if abono < 0:
+        raise HTTPException(status_code=400, detail="El abono no puede ser negativo")
+    if abono > _d(a_decimal(desglose["total"]) + a_decimal(0.01)):
+        raise HTTPException(
+            status_code=400, detail="El abono no puede ser mayor al saldo pendiente"
+        )
+    aplicado = _aplicar_abono_renovacion(abono, desglose)
+
+    monto_nuevo_valor = getattr(datos, "monto_nuevo", None)
+    if monto_nuevo_valor is None:
+        monto_nuevo = aplicado["capital_restante"]
+    else:
+        monto_nuevo = _d(a_decimal(monto_nuevo_valor))
+    if monto_nuevo <= 0:
+        raise HTTPException(
+            status_code=400, detail="El monto nuevo del préstamo debe ser mayor a 0"
+        )
+    if monto_nuevo < _d(a_decimal(aplicado["capital_restante"]) - a_decimal(0.01)):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "El monto nuevo debe cubrir al menos el capital pendiente "
+                f"(${aplicado['capital_restante']:,.2f})"
+            ),
+        )
+
+    porcentaje = float(datos.porcentaje_interes or 0.0)
+    if porcentaje < 0:
+        raise HTTPException(
+            status_code=400, detail="El porcentaje de interés no puede ser negativo"
+        )
+    numero_cuotas = int(datos.numero_cuotas or 0)
+    if numero_cuotas < 1:
+        raise HTTPException(
+            status_code=400, detail="Debe haber al menos 1 cuota"
+        )
+
+    interes_anterior = _d(
+        a_decimal(aplicado["interes_restante"]) + a_decimal(aplicado["mora_restante"])
+    )
+    aplicacion = getattr(tipo_prestamo, "aplicacion_interes", "por_pago") or "por_pago"
+    dias_entre_cuotas = dias_intervalo(tipo_prestamo)
+    interes_nuevo = _d(
+        calcular_interes_total(
+            monto_nuevo,
+            porcentaje,
+            numero_cuotas,
+            aplicacion=aplicacion,
+            dias_entre_cuotas=dias_entre_cuotas,
+        )
+    )
+    interes_total = _d(a_decimal(interes_anterior) + a_decimal(interes_nuevo))
+    monto_total = _d(a_decimal(monto_nuevo) + a_decimal(interes_total))
+    valor_cuota = _redondeo_financiero(
+        db, _d(a_decimal(monto_total) / numero_cuotas)
+    )
+
+    capital_regular = _d(a_decimal(monto_nuevo) / numero_cuotas)
+    interes_regular = _d(a_decimal(interes_total) / numero_cuotas)
+    cuotas: list[dict] = []
+    for i in range(1, numero_cuotas + 1):
+        if i == numero_cuotas:
+            v_cap = _d(a_decimal(monto_nuevo) - a_decimal(capital_regular) * (numero_cuotas - 1))
+            v_int = _d(a_decimal(interes_total) - a_decimal(interes_regular) * (numero_cuotas - 1))
+        else:
+            v_cap = capital_regular
+            v_int = interes_regular
+        v_cuota = _d(a_decimal(v_cap) + a_decimal(v_int))
+        fecha = fecha_vencimiento_cuota(
+            datos.fecha_renovacion,
+            i,
+            tipo_prestamo.intervalo_pago if tipo_prestamo else None,
+            tipo_prestamo.intervalo_dias if tipo_prestamo else None,
+            tipo_prestamo.dias_cobro if tipo_prestamo else None,
+        )
+        cuotas.append(
+            {
+                "numero_cuota": i,
+                "fecha_vencimiento": fecha,
+                "valor_cuota": v_cuota,
+                "capital": v_cap,
+                "interes": v_int,
+                "mora": 0.0,
+                "estado": "pendiente",
+                "saldo": v_cuota,
+                "aplicado": None,
+                "nota": None,
+            }
+        )
+
+    capital_adicional = _d(
+        a_decimal(monto_nuevo) - a_decimal(aplicado["capital_restante"])
+    )
+    capital_requerido = max(
+        0.0, _d(a_decimal(monto_nuevo) - a_decimal(desglose["capital"]))
+    )
+    capital_disponible = _capital_disponible(db, prestamo.usuario_id)
+    return {
+        "prestamo_id": prestamo.id,
+        "saldo_pendiente_actual": desglose["saldo_pendiente"],
+        "capital_pendiente": desglose["capital"],
+        "interes_pendiente": desglose["interes"],
+        "mora_pendiente": desglose["mora"],
+        "total_pendiente": desglose["total"],
+        "abono": abono,
+        "abono_aplicado_mora": aplicado["mora_pagada"],
+        "abono_aplicado_interes": aplicado["interes_pagado"],
+        "abono_aplicado_capital": aplicado["capital_pagado"],
+        "capital_absorbido": aplicado["capital_restante"],
+        "capital_adicional": capital_adicional,
+        "monto_nuevo": monto_nuevo,
+        "porcentaje_interes": porcentaje,
+        "numero_cuotas": numero_cuotas,
+        "fecha_renovacion": datos.fecha_renovacion,
+        "interes_anterior": interes_anterior,
+        "interes_nuevo": interes_nuevo,
+        "interes_total": interes_total,
+        "monto_total": monto_total,
+        "valor_cuota": valor_cuota,
+        "capital_requerido": capital_requerido,
+        "capital_disponible": capital_disponible,
+        "capital_suficiente": capital_disponible + 0.01 >= capital_requerido,
+        "cuotas": cuotas,
+    }
+
+
+def _preparar_renovacion(db: Session, prestamo_id: int, renovacion, usuario_id=None) -> tuple[Prestamo, dict]:
+    prestamo_original = (
+        aplicar_filtro_usuario(db.query(Prestamo), Prestamo)
+        .filter(Prestamo.id == prestamo_id)
+        .first()
+    )
     if not prestamo_original:
         raise HTTPException(status_code=404, detail="Prestamo no encontrado")
     if prestamo_original.estado in ["pagado", "perdido", "renovado"]:
-        raise HTTPException(status_code=400, detail=f"No se puede renovar un prestamo en estado {prestamo_original.estado}")
-
-    dueño = prestamo_original.usuario_id
-    tipo_renovacion = db.query(TipoPrestamo).filter(TipoPrestamo.id == prestamo_original.tipo_prestamo_id).first()
-
-    # T4.3: elegibilidad según la política de renovación (defaults permisivos).
+        raise HTTPException(
+            status_code=400,
+            detail=f"No se puede renovar un prestamo en estado {prestamo_original.estado}",
+        )
+    tipo_renovacion = (
+        db.query(TipoPrestamo)
+        .filter(TipoPrestamo.id == prestamo_original.tipo_prestamo_id)
+        .first()
+    )
     _elegibilidad_renovacion(db, prestamo_original, renovacion)
+    plan = _planificar_renovacion(db, prestamo_original, renovacion, tipo_renovacion)
+    return prestamo_original, plan
 
-    saldo = prestamo_original.saldo_pendiente
 
-    abono = renovacion.abono or 0.0
-    if abono > saldo:
-        raise HTTPException(status_code=400, detail="El abono no puede ser mayor al saldo pendiente")
-    capital_nuevo = _d(a_decimal(saldo) - a_decimal(abono))
+def simular_renovacion(db: Session, prestamo_id: int, renovacion, usuario_id=None) -> dict:
+    _, plan = _preparar_renovacion(db, prestamo_id, renovacion, usuario_id)
+    return plan
 
-    interes_total = _d(a_decimal(capital_nuevo) * a_decimal(renovacion.porcentaje_interes) / 100 * renovacion.numero_cuotas)
-    monto_total = _d(a_decimal(capital_nuevo) + a_decimal(interes_total))
-    valor_cuota = _d(a_decimal(monto_total) / renovacion.numero_cuotas)
-    snapshot_politica = _construir_snapshot(db, dueño)
+
+def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None, ip_address: str | None = None):
+    prestamo_original, plan = _preparar_renovacion(db, prestamo_id, renovacion, usuario_id)
+    if plan["capital_requerido"] > 0 and not plan["capital_suficiente"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Capital insuficiente para la renovación: se requieren "
+                f"${plan['capital_requerido']:,.2f} y hay disponibles "
+                f"${plan['capital_disponible']:,.2f}"
+            ),
+        )
+    dueño = prestamo_original.usuario_id
+    tipo_renovacion = (
+        db.query(TipoPrestamo)
+        .filter(TipoPrestamo.id == prestamo_original.tipo_prestamo_id)
+        .first()
+    )
+    snapshot_politica = _construir_snapshot(db, dueño, tipo_prestamo=tipo_renovacion)
 
     try:
         nuevo_prestamo = Prestamo(
             cliente_id=prestamo_original.cliente_id,
             tipo_prestamo_id=prestamo_original.tipo_prestamo_id,
             fecha_prestamo=renovacion.fecha_renovacion,
-            capital_prestado=capital_nuevo,
-            porcentaje_interes=renovacion.porcentaje_interes,
-            interes_total=interes_total,
-            monto_total=monto_total,
-            numero_cuotas=renovacion.numero_cuotas,
-            valor_cuota=valor_cuota,
-            saldo_pendiente=monto_total,
+            capital_prestado=plan["monto_nuevo"],
+            porcentaje_interes=plan["porcentaje_interes"],
+            interes_total=plan["interes_total"],
+            monto_total=plan["monto_total"],
+            numero_cuotas=plan["numero_cuotas"],
+            valor_cuota=plan["valor_cuota"],
+            saldo_pendiente=plan["monto_total"],
             estado="activo",
             observaciones=renovacion.observaciones,
             usuario_id=dueño,
@@ -649,67 +923,94 @@ def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None,
         db.add(nuevo_prestamo)
         db.flush()
 
-        cuota_reg = valor_cuota
-        cap_reg = _d(a_decimal(capital_nuevo) / renovacion.numero_cuotas)
-        int_reg = _d(a_decimal(interes_total) / renovacion.numero_cuotas)
-
-        for i in range(1, renovacion.numero_cuotas + 1):
-            fecha_vencimiento = fecha_vencimiento_cuota(
-                renovacion.fecha_renovacion, i,
-                tipo_renovacion.intervalo_pago if tipo_renovacion else None,
-                tipo_renovacion.intervalo_dias if tipo_renovacion else None,
+        for cuota_plan in plan["cuotas"]:
+            db.add(
+                PrestamoCuota(
+                    prestamo_id=nuevo_prestamo.id,
+                    numero_cuota=cuota_plan["numero_cuota"],
+                    fecha_vencimiento=cuota_plan["fecha_vencimiento"],
+                    valor_cuota=cuota_plan["valor_cuota"],
+                    monto_interes=cuota_plan["interes"],
+                    capital=cuota_plan["capital"],
+                    interes=cuota_plan["interes"],
+                    mora=0.0,
+                    referencia_pago=generar_referencia_unica_cuota(
+                        nuevo_prestamo.id, cuota_plan["numero_cuota"]
+                    ),
+                    estado="pendiente",
+                )
             )
-            
-            if i == renovacion.numero_cuotas:
-                v_cuota = _d(a_decimal(monto_total) - a_decimal(cuota_reg) * (renovacion.numero_cuotas - 1))
-                v_cap = _d(a_decimal(capital_nuevo) - a_decimal(cap_reg) * (renovacion.numero_cuotas - 1))
-                v_int = _d(a_decimal(interes_total) - a_decimal(int_reg) * (renovacion.numero_cuotas - 1))
-            else:
-                v_cuota = cuota_reg
-                v_cap = cap_reg
-                v_int = int_reg
 
-            cuota = PrestamoCuota(
-                prestamo_id=nuevo_prestamo.id,
-                numero_cuota=i,
-                fecha_vencimiento=fecha_vencimiento,
-                valor_cuota=v_cuota,
-                capital=v_cap,
-                interes=v_int,
-                mora=0.0,
-                referencia_pago=generar_referencia_unica_cuota(nuevo_prestamo.id, i),  # <-- REFERENCIA AUTO-GENERADA EN RENOVACIÓN
-                estado="pendiente"
-            )
-            db.add(cuota)
+        from app.services.estados_cuota import ESTADOS_PENDIENTES
 
+        db.query(PrestamoCuota).filter(
+            PrestamoCuota.prestamo_id == prestamo_original.id,
+            PrestamoCuota.estado.in_(ESTADOS_PENDIENTES),
+        ).update({"estado": "refinanciada"}, synchronize_session=False)
+        db.query(Mora).filter(
+            Mora.prestamo_id == prestamo_original.id,
+            Mora.estado == "generada",
+        ).update({"estado": "cancelada"}, synchronize_session=False)
         prestamo_original.estado = "renovado"
+        prestamo_original.saldo_pendiente = 0.0
 
         renovacion_registro = PrestamoRenovacion(
             prestamo_anterior_id=prestamo_original.id,
             prestamo_nuevo_id=nuevo_prestamo.id,
             fecha=renovacion.fecha_renovacion,
             observaciones=renovacion.observaciones,
-            usuario_id=dueño
+            usuario_id=dueño,
+            capital_anterior=plan["capital_pendiente"],
+            interes_anterior=plan["interes_pendiente"],
+            mora_anterior=plan["mora_pendiente"],
+            abono=plan["abono"],
+            monto_nuevo=plan["monto_nuevo"],
+            interes_nuevo=plan["interes_nuevo"],
         )
         db.add(renovacion_registro)
 
-        if abono > 0:
+        delta_capital = _d(
+            a_decimal(plan["monto_nuevo"]) - a_decimal(plan["capital_pendiente"])
+        )
+        if delta_capital != 0 or plan["abono"] > 0:
             capital_obj = (
-                db.query(Capital)
-                .filter(Capital.usuario_id == dueño)
-                .first()
+                db.query(Capital).filter(Capital.usuario_id == dueño).first()
             )
-            if capital_obj:
-                capital_obj.monto_total += abono
-                mov_abono = MovimientoCapital(
-                    tipo_movimiento="pago_recibido",
-                    descripcion=f"Abono por renovación del préstamo #{prestamo_original.id}",
-                    valor=abono,
-                    fecha=renovacion.fecha_renovacion,
-                    prestamo_id=nuevo_prestamo.id,
-                    usuario_id=dueño
+            if capital_obj is None:
+                capital_obj = Capital(usuario_id=dueño, monto_total=0.0)
+                db.add(capital_obj)
+            if delta_capital != 0:
+                capital_obj.monto_total = _d(
+                    a_decimal(capital_obj.monto_total or 0.0) - a_decimal(delta_capital)
                 )
-                db.add(mov_abono)
+                if delta_capital > 0:
+                    db.add(
+                        MovimientoCapital(
+                            tipo_movimiento="prestamo_otorgado",
+                            descripcion=(
+                                f"Renovación préstamo #{prestamo_original.id} → "
+                                f"#{nuevo_prestamo.id} (capital adicional)"
+                            ),
+                            valor=delta_capital,
+                            fecha=renovacion.fecha_renovacion,
+                            prestamo_id=nuevo_prestamo.id,
+                            usuario_id=dueño,
+                        )
+                    )
+                else:
+                    db.add(
+                        MovimientoCapital(
+                            tipo_movimiento="pago_recibido",
+                            descripcion=(
+                                f"Renovación préstamo #{prestamo_original.id}: "
+                                "capital no renovado"
+                            ),
+                            valor=_d(a_decimal(0) - a_decimal(delta_capital)),
+                            fecha=renovacion.fecha_renovacion,
+                            prestamo_id=nuevo_prestamo.id,
+                            usuario_id=dueño,
+                        )
+                    )
 
         db.commit()
         db.refresh(nuevo_prestamo)
@@ -724,10 +1025,18 @@ def renovar_prestamo(db: Session, prestamo_id: int, renovacion, usuario_id=None,
             valores_nuevos={
                 "prestamo_anterior_id": prestamo_original.id,
                 "prestamo_nuevo_id": nuevo_prestamo.id,
-                "capital_nuevo": capital_nuevo,
-                "abono": abono,
+                "capital_anterior": plan["capital_pendiente"],
+                "interes_anterior": plan["interes_pendiente"],
+                "mora_anterior": plan["mora_pendiente"],
+                "abono": plan["abono"],
+                "monto_nuevo": plan["monto_nuevo"],
+                "interes_nuevo": plan["interes_nuevo"],
+                "monto_total": plan["monto_total"],
             },
-            descripcion=f"Renovación del préstamo #{prestamo_original.id} → nuevo préstamo #{nuevo_prestamo.id}",
+            descripcion=(
+                f"Renovación del préstamo #{prestamo_original.id} → "
+                f"nuevo préstamo #{nuevo_prestamo.id}"
+            ),
             ip_address=ip_address,
         )
         return nuevo_prestamo
@@ -820,12 +1129,15 @@ def ajustar_capital_prestamo(db: Session, prestamo_id: int, nuevo_capital: float
     
     if db_prestamo.estado != "activo":
         raise HTTPException(status_code=400, detail="Solo se pueden ajustar préstamos activos")
-    
-    diferencia = nuevo_capital - db_prestamo.capital_prestado
-    
+    if nuevo_capital is None or float(nuevo_capital) <= 0:
+        raise HTTPException(status_code=400, detail="El capital debe ser mayor a 0")
+    nuevo_capital = round(float(nuevo_capital), 2)
+
+    diferencia = round(nuevo_capital - db_prestamo.capital_prestado, 2)
+
     if diferencia > 0:
-        capital = db.query(Capital).first()
-        if not capital or capital.monto_total < diferencia:
+        disponible = _capital_disponible(db, db_prestamo.usuario_id)
+        if disponible + 0.01 < diferencia:
             raise HTTPException(status_code=400, detail="Capital insuficiente para el ajuste")
     
     capital_anterior = db_prestamo.capital_prestado
@@ -898,6 +1210,87 @@ def ajustar_capital_prestamo(db: Session, prestamo_id: int, nuevo_capital: float
     )
     
     return db_prestamo
+
+
+def simular_ajuste_capital(db: Session, prestamo_id: int, nuevo_capital: float, usuario_id=None) -> dict:
+    db_prestamo = (
+        aplicar_filtro_usuario(db.query(Prestamo), Prestamo)
+        .filter(Prestamo.id == prestamo_id)
+        .first()
+    )
+    if not db_prestamo:
+        raise HTTPException(status_code=404, detail="Préstamo no encontrado")
+    if db_prestamo.estado != "activo":
+        raise HTTPException(status_code=400, detail="Solo se pueden ajustar préstamos activos")
+    if nuevo_capital is None or float(nuevo_capital) <= 0:
+        raise HTTPException(status_code=400, detail="El capital debe ser mayor a 0")
+    nuevo_capital = round(float(nuevo_capital), 2)
+    capital_anterior = float(db_prestamo.capital_prestado or 0.0)
+    diferencia = round(nuevo_capital - capital_anterior, 2)
+    capital_requerido = max(0.0, diferencia)
+    capital_disponible = _capital_disponible(db, db_prestamo.usuario_id)
+    interes_total = round(
+        nuevo_capital * (db_prestamo.porcentaje_interes / 100) * db_prestamo.numero_cuotas,
+        2,
+    )
+    monto_total = round(nuevo_capital + interes_total, 2)
+    valor_cuota = round(monto_total / db_prestamo.numero_cuotas, 2)
+    pagado_no_devuelto = (
+        db.query(func.coalesce(func.sum(Pago.capital_pagado + Pago.interes_pagado), 0.0))
+        .filter(
+            Pago.prestamo_id == prestamo_id,
+            Pago.estado_pago != "devuelto",
+        )
+        .scalar()
+    )
+    saldo_pendiente = max(0.0, round(monto_total - pagado_no_devuelto, 2))
+    cuotas = (
+        db.query(PrestamoCuota)
+        .filter(PrestamoCuota.prestamo_id == prestamo_id)
+        .order_by(PrestamoCuota.numero_cuota.asc())
+        .all()
+    )
+    proyeccion = []
+    for cuota in cuotas:
+        afectada = cuota.estado in ("pendiente", "vencido", "prorrogada")
+        capital_cuota = (
+            round(nuevo_capital / db_prestamo.numero_cuotas, 2)
+            if afectada
+            else float(cuota.capital or 0.0)
+        )
+        interes_cuota = (
+            round(interes_total / db_prestamo.numero_cuotas, 2)
+            if afectada
+            else float(cuota.interes or 0.0)
+        )
+        valor = valor_cuota if afectada else float(cuota.valor_cuota or 0.0)
+        proyeccion.append(
+            {
+                "numero_cuota": cuota.numero_cuota,
+                "fecha_vencimiento": cuota.fecha_vencimiento,
+                "valor_cuota": valor,
+                "capital": capital_cuota,
+                "interes": interes_cuota,
+                "mora": float(cuota.mora or 0.0),
+                "estado": cuota.estado,
+                "saldo": valor,
+                "aplicado": None,
+                "nota": "Recalculada" if afectada else "Sin cambios",
+            }
+        )
+    return {
+        "prestamo_id": prestamo_id,
+        "capital_anterior": capital_anterior,
+        "nuevo_capital": nuevo_capital,
+        "interes_total": interes_total,
+        "monto_total": monto_total,
+        "valor_cuota": valor_cuota,
+        "saldo_pendiente": saldo_pendiente,
+        "capital_requerido": capital_requerido,
+        "capital_disponible": capital_disponible,
+        "capital_suficiente": capital_disponible + 0.01 >= capital_requerido,
+        "cuotas": proyeccion,
+    }
 
 
 def reestructurar_prestamo(db: Session, prestamo_id: int, datos, usuario_id: int, ip_address: str | None = None):
@@ -1040,6 +1433,7 @@ def reestructurar_prestamo(db: Session, prestamo_id: int, datos, usuario_id: int
                 datos.fecha_inicio, i,
                 tipo_reestructuracion.intervalo_pago if tipo_reestructuracion else None,
                 tipo_reestructuracion.intervalo_dias if tipo_reestructuracion else None,
+                tipo_reestructuracion.dias_cobro if tipo_reestructuracion else None,
             ),
             valor_cuota=round(val_capital + val_interes, 2),
             monto_interes=val_interes,
@@ -1102,3 +1496,156 @@ def reestructurar_prestamo(db: Session, prestamo_id: int, datos, usuario_id: int
     )
 
     return reestructuracion
+
+def simular_reestructuracion(db: Session, prestamo_id: int, datos, usuario_id=None) -> dict:
+    prestamo = (
+        aplicar_filtro_usuario(db.query(Prestamo), Prestamo)
+        .filter(Prestamo.id == prestamo_id)
+        .first()
+    )
+    if not prestamo:
+        raise HTTPException(status_code=404, detail="Préstamo no encontrado")
+    if prestamo.estado != "activo":
+        raise HTTPException(
+            status_code=400,
+            detail=f"No se puede reestructurar un préstamo en estado {prestamo.estado}",
+        )
+    tipo_reestructuracion = (
+        db.query(TipoPrestamo)
+        .filter(TipoPrestamo.id == prestamo.tipo_prestamo_id)
+        .first()
+    )
+    hoy = date.today()
+    cuotas_vencidas = (
+        db.query(PrestamoCuota)
+        .filter(
+            PrestamoCuota.prestamo_id == prestamo_id,
+            PrestamoCuota.estado.in_(["vencido", "parcial", "prorrogada"]),
+            PrestamoCuota.fecha_vencimiento < hoy,
+        )
+        .count()
+    )
+    moras_generadas = (
+        db.query(Mora)
+        .filter(Mora.prestamo_id == prestamo_id, Mora.estado == "generada")
+        .count()
+    )
+    if cuotas_vencidas == 0 and moras_generadas == 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "El préstamo no tiene cuotas vencidas; la reestructuración aplica "
+                "solo a préstamos en mora"
+            ),
+        )
+    cuotas_previas = (
+        db.query(PrestamoCuota)
+        .filter(
+            PrestamoCuota.prestamo_id == prestamo_id,
+            PrestamoCuota.estado.in_(["pendiente", "vencido", "prorrogada"]),
+        )
+        .all()
+    )
+    ids_con_pago = (
+        {
+            fila[0]
+            for fila in db.query(Pago.cuota_id)
+            .filter(Pago.cuota_id.in_([c.id for c in cuotas_previas]))
+            .distinct()
+            .all()
+        }
+        if cuotas_previas
+        else set()
+    )
+    ids_eliminar = [c.id for c in cuotas_previas if c.id not in ids_con_pago]
+    parciales = (
+        db.query(PrestamoCuota)
+        .filter(
+            PrestamoCuota.prestamo_id == prestamo_id,
+            PrestamoCuota.estado == "parcial",
+        )
+        .all()
+    )
+    pagado_por_cuota = (
+        dict(
+            db.query(Pago.cuota_id, func.coalesce(func.sum(Pago.valor_pagado), 0.0))
+            .filter(
+                Pago.cuota_id.in_([c.id for c in parciales]),
+                Pago.estado_pago != "devuelto",
+            )
+            .group_by(Pago.cuota_id)
+            .all()
+        )
+        if parciales
+        else {}
+    )
+    residuales = round(
+        sum(
+            max(c.valor_cuota - pagado_por_cuota.get(c.id, 0.0), 0.0)
+            for c in parciales
+        ),
+        2,
+    )
+    saldo_anterior = round(prestamo.saldo_pendiente, 2)
+    base = round(max(saldo_anterior - residuales, 0.0), 2)
+    if base <= 0:
+        raise HTTPException(
+            status_code=400, detail="No hay saldo pendiente para reestructurar"
+        )
+    interes_nuevo = round(
+        base * (datos.porcentaje_interes / 100) * datos.numero_cuotas, 2
+    )
+    plan_total = round(base + interes_nuevo, 2)
+    valor_cuota = round(plan_total / datos.numero_cuotas, 2)
+    max_numero = (
+        db.query(func.max(PrestamoCuota.numero_cuota))
+        .filter(PrestamoCuota.prestamo_id == prestamo_id)
+        .scalar()
+        or 0
+    )
+    capital_regular = round(base / datos.numero_cuotas, 2)
+    interes_regular = round(interes_nuevo / datos.numero_cuotas, 2)
+    cuotas = []
+    for i in range(datos.numero_cuotas):
+        if i == datos.numero_cuotas - 1:
+            val_capital = round(base - capital_regular * i, 2)
+            val_interes = round(interes_nuevo - interes_regular * i, 2)
+        else:
+            val_capital = capital_regular
+            val_interes = interes_regular
+        numero = max_numero + i + 1
+        fecha = fecha_vencimiento_cuota(
+            datos.fecha_inicio,
+            i,
+            tipo_reestructuracion.intervalo_pago if tipo_reestructuracion else None,
+            tipo_reestructuracion.intervalo_dias if tipo_reestructuracion else None,
+            tipo_reestructuracion.dias_cobro if tipo_reestructuracion else None,
+        )
+        cuotas.append(
+            {
+                "numero_cuota": numero,
+                "fecha_vencimiento": fecha,
+                "valor_cuota": round(val_capital + val_interes, 2),
+                "capital": val_capital,
+                "interes": val_interes,
+                "mora": 0.0,
+                "estado": "pendiente",
+                "saldo": round(val_capital + val_interes, 2),
+                "aplicado": None,
+                "nota": None,
+            }
+        )
+    return {
+        "prestamo_id": prestamo_id,
+        "saldo_anterior": saldo_anterior,
+        "residuales": residuales,
+        "base": base,
+        "interes_nuevo": interes_nuevo,
+        "plan_total": plan_total,
+        "numero_cuotas": datos.numero_cuotas,
+        "porcentaje_interes": datos.porcentaje_interes,
+        "valor_cuota": valor_cuota,
+        "fecha_inicio": datos.fecha_inicio,
+        "cuotas_reemplazadas": len(ids_eliminar),
+        "cuotas": cuotas,
+    }

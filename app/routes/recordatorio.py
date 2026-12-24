@@ -16,11 +16,14 @@ router = APIRouter(prefix="/recordatorios", tags=["Recordatorios"])
 @router.get("/destinatarios", response_model=DestinatariosOut)
 def listar_destinatarios(
     tipo: str = Query(default="proximos"),
-    dias: int = Query(default=3, ge=1, le=30),
+    dias: int = Query(default=3, ge=0, le=30),
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_rol("admin", "prestamista")),
 ):
-    """Total y detalle de destinatarios antes de enviar el recordatorio."""
+    """Total y detalle de destinatarios antes de enviar el recordatorio.
+
+    Con `tipo=proximos&dias=0` devuelve únicamente las cuotas que vencen hoy.
+    """
     filas = recordatorio_service.destinatarios(db, tipo, dias)
     return DestinatariosOut(tipo=tipo, dias=dias, total=len(filas), destinatarios=filas)
 
@@ -29,7 +32,7 @@ def listar_destinatarios(
 def previsualizar(
     plantilla_id: int,
     tipo: str = Query(default="proximos"),
-    dias: int = Query(default=3, ge=1, le=30),
+    dias: int = Query(default=3, ge=0, le=30),
     db: Session = Depends(get_db),
     current_user: dict = Depends(require_rol("admin", "prestamista")),
 ):

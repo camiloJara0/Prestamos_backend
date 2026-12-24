@@ -1,8 +1,10 @@
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 from typing import Optional
 import json
 
-INTERVALOS_PAGO = ("mensual", "quincenal", "bimestral", "personalizado")
+from app.utils.frecuencia import parsear_dias_cobro, separar_dias_cobro
+
+INTERVALOS_PAGO = ("mensual", "quincenal", "bimestral", "personalizado", "dias_fijos")
 APLICACIONES_INTERES = ("mensual", "por_pago")
 
 # Configuración de pago POR TIPO DE PRÉSTAMO (cascada: usuario → tipo → global).
@@ -61,12 +63,39 @@ class TipoPrestamoBase(BaseModel):
     estado: Optional[str] = "activo"
     intervalo_pago: Optional[str] = "mensual"
     intervalo_dias: Optional[int] = None
+    dias_cobro: Optional[list[int]] = None  # días fijos del mes: intervalo_pago = "dias_fijos"
     # Cómo se aplica el interés: "mensual" (% por mes cubierto) o
     # "por_pago" (% por cada cuota/pago).
     aplicacion_interes: Optional[str] = "por_pago"
     # Configuración de pago por tipo (JSON strings; cascada usuario → tipo → global).
     politica_pago: Optional[str] = None
     configuracion_pago: Optional[str] = None
+
+    @field_validator("dias_cobro", mode="before")
+    @classmethod
+    def normalizar_dias_cobro(cls, valor):
+        if valor is None or valor == "":
+            return None
+        if isinstance(valor, str):
+            texto = valor.strip()
+            if not texto:
+                return None
+            try:
+                datos = json.loads(texto)
+            except (TypeError, ValueError):
+                datos = separar_dias_cobro(texto)
+            valor = datos
+        if isinstance(valor, (int, float)):
+            valor = [valor]
+        if isinstance(valor, (list, tuple, set)):
+            dias = []
+            for item in valor:
+                try:
+                    dias.append(int(str(item).strip()))
+                except (TypeError, ValueError):
+                    raise ValueError("dias_cobro debe contener días enteros entre 1 y 31")
+            return dias
+        raise ValueError("dias_cobro debe ser una lista de días entre 1 y 31")
 
     @model_validator(mode="after")
     def validar_intervalo(self):
@@ -77,6 +106,16 @@ class TipoPrestamoBase(BaseModel):
                 raise ValueError("El intervalo personalizado requiere intervalo_dias >= 1")
         elif self.intervalo_dias is not None:
             raise ValueError("intervalo_dias solo aplica cuando intervalo_pago es 'personalizado'")
+        if self.intervalo_pago == "dias_fijos":
+            if not self.dias_cobro:
+                raise ValueError("El intervalo de días fijos requiere al menos un día del mes (1-31)")
+            if any(dia < 1 or dia > 31 for dia in self.dias_cobro):
+                raise ValueError("Los días de cobro deben estar entre 1 y 31")
+            self.dias_cobro = parsear_dias_cobro(self.dias_cobro)
+        elif self.dias_cobro:
+            raise ValueError("dias_cobro solo aplica cuando intervalo_pago es 'dias_fijos'")
+        else:
+            self.dias_cobro = None
         if (self.aplicacion_interes or "por_pago") not in APLICACIONES_INTERES:
             raise ValueError(f"aplicacion_interes debe ser uno de: {', '.join(APLICACIONES_INTERES)}")
         try:

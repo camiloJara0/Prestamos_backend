@@ -29,6 +29,36 @@ class AbonoCreate(BaseModel):
     observaciones: Optional[str] = None
 
 
+class AbonoPreviewCuotaOut(BaseModel):
+    cuota_id: int
+    numero_cuota: int
+    fecha_vencimiento: date
+    valor_cuota: float
+    estado: str
+    valor_pendiente_antes: float
+    valor_aplicado: float
+    valor_pendiente_despues: float
+    capital_pagado: float = 0.0
+    interes_pagado: float = 0.0
+    mora_pagada: float = 0.0
+    capital_restante: float = 0.0
+    interes_restante: float = 0.0
+    mora_restante: float = 0.0
+    estado_resultante: str
+
+
+class AbonoPreviewOut(BaseModel):
+    prestamo_id: int
+    valor: float
+    saldo_pendiente_antes: float
+    nuevo_saldo_pendiente: float
+    total_capital: float
+    total_interes: float
+    total_mora: float
+    cuotas_amortizadas: int
+    cuotas: list[AbonoPreviewCuotaOut]
+
+
 class PagoDevolucionCreate(BaseModel):
     motivo_devolucion: str = Field(
         ..., 

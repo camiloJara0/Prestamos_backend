@@ -30,11 +30,18 @@ def _directorio() -> str:
     return CONTRATOS_DIR
 
 
-def etiqueta_frecuencia(intervalo_pago: str | None, intervalo_dias: int | None = None) -> str:
+def etiqueta_frecuencia(intervalo_pago: str | None, intervalo_dias: int | None = None, dias_cobro=None) -> str:
     """RF-076: etiqueta de frecuencia de pago para textos legales."""
+    from app.utils.frecuencia import formatear_dias_cobro, parsear_dias_cobro
+
     intervalo = intervalo_pago or "mensual"
     if intervalo == "personalizado":
         return f"cada {intervalo_dias or 30} días"
+    if intervalo == "dias_fijos":
+        dias = parsear_dias_cobro(dias_cobro) or [30]
+        if len(dias) == 1:
+            return f"el día {dias[0]} de cada mes"
+        return f"los días {formatear_dias_cobro(dias)} de cada mes"
     return {"mensual": "mensuales", "quincenal": "quincenales", "bimestral": "bimestrales"}.get(intervalo, "mensuales")
 
 
@@ -124,6 +131,7 @@ def emitir_contrato(
         "frecuencia": etiqueta_frecuencia(
             getattr(tipo, "intervalo_pago", None) if tipo else None,
             getattr(tipo, "intervalo_dias", None) if tipo else None,
+            getattr(tipo, "dias_cobro", None) if tipo else None,
         ),
         "porcentaje_interes": solicitud.porcentaje_interes,
         "motivo": solicitud.motivo,

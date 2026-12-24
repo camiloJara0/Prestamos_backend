@@ -38,7 +38,7 @@ class RecordatorioPreviewOut(BaseModel):
 
 class RecordatorioEnvioIn(BaseModel):
     tipo: TipoRecordatorio
-    dias: int = Field(default=3, ge=1, le=30)
+    dias: int = Field(default=3, ge=0, le=30)
     plantilla_id: int
     forzar: bool = False
 

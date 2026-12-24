@@ -149,6 +149,42 @@ def _componentes(fila: PlantillaMeta) -> list[dict]:
         return []
 
 
+def _encabezado(components) -> dict | None:
+    return next(
+        (c for c in components or [] if str(c.get("type", "")).upper() == "HEADER"),
+        None,
+    )
+
+
+def _formato_encabezado(components) -> str:
+    header = _encabezado(components)
+    return str((header or {}).get("format") or "").upper()
+
+
+def _subir_documento(creds: dict, documento: bytes, nombre_archivo: str) -> str:
+    """Sube el PDF a Meta y devuelve su media_id para el encabezado DOCUMENT."""
+    phone_id = creds.get("phone_number_id")
+    if not phone_id:
+        raise HTTPException(
+            status_code=400,
+            detail="WhatsApp Cloud API no configurada: falta phone_number_id para subir el documento.",
+        )
+    respuesta = _http(
+        "POST",
+        f"{_API_BASE}/{phone_id}/media",
+        headers=_headers(creds["access_token"]),
+        files={"file": (nombre_archivo or "documento.pdf", documento, "application/pdf")},
+        data={"messaging_product": "whatsapp", "type": "document"},
+    )
+    media_id = str(respuesta.get("id") or "").strip()
+    if not media_id:
+        raise HTTPException(
+            status_code=502,
+            detail="Meta no devolvió el identificador del documento adjunto.",
+        )
+    return media_id
+
+
 def _contar_parametros(components) -> int:
     body = next(
         (c for c in components or [] if str(c.get("type", "")).upper() == "BODY"),
@@ -206,19 +242,19 @@ def _detalle_parametros_body(
 def _parametros_body(components) -> tuple[int, str]:
     """Valida la estructura de la plantilla y devuelve (n parámetros, cuerpo)."""
     n, texto, _, _ = _detalle_parametros_body(components)
-    header = next(
-        (c for c in components or [] if str(c.get("type", "")).upper() == "HEADER"),
-        None,
-    )
+    header = _encabezado(components)
     if header:
-        if str(header.get("format", "")).upper() in ("IMAGE", "VIDEO", "DOCUMENT"):
+        formato = str(header.get("format", "")).upper()
+        if formato in ("IMAGE", "VIDEO"):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "La plantilla usa encabezado multimedia; esta versión solo "
-                    "soporta cuerpo de texto."
+                    "La plantilla usa un encabezado multimedia distinto de DOCUMENT; "
+                    "no soportado para comprobantes PDF."
                 ),
             )
+        if formato == "DOCUMENT":
+            return n, texto
         if _VARIABLE.search(str(header.get("text") or "")):
             raise HTTPException(
                 status_code=400,
@@ -355,6 +391,7 @@ def _upsert(db: Session, datos: dict, waba_id: str, usuario_id=None) -> Plantill
 
 
 def _serializar(fila: PlantillaMeta, plantilla_id=None) -> dict:
+    header_formato = _formato_encabezado(_componentes(fila))
     return {
         "id": fila.id,
         "meta_template_id": fila.meta_template_id,
@@ -367,6 +404,8 @@ def _serializar(fila: PlantillaMeta, plantilla_id=None) -> dict:
         "quality_score": fila.quality_score,
         "plantilla_id": plantilla_id,
         "fija": es_meta_plantilla_fija(fila.meta_template_id),
+        "header_formato": header_formato or None,
+        "adjunto_documento": header_formato == "DOCUMENT",
         "ultima_sincronizacion": fila.ultima_sincronizacion,
     }
 
@@ -738,11 +777,23 @@ def crear(db: Session, datos) -> dict:
         raise HTTPException(
             status_code=400, detail="La plantilla interna no tiene cuerpo."
         )
-    componentes = [{"type": "BODY", "text": texto}]
+    componentes = []
+    if getattr(plantilla, "adjunto", None) == "comprobante_pago":
+        header = {"type": "HEADER", "format": "DOCUMENT"}
+        header_handle = (
+            getattr(datos, "header_handle", None)
+            or os.getenv("WHATSAPP_META_HEADER_HANDLE_COMPROBANTE_PAGO")
+            or ""
+        ).strip()
+        if header_handle:
+            header["example"] = {"header_handle": [header_handle]}
+        componentes.append(header)
+    componente_cuerpo = {"type": "BODY", "text": texto}
     if orden:
-        componentes[0]["example"] = {
+        componente_cuerpo["example"] = {
             "body_text": [[VARIABLES_CONOCIDAS.get(var, "ejemplo") for var in orden]]
         }
+    componentes.append(componente_cuerpo)
     respuesta = _http(
         "POST",
         f"{_API_BASE}/{creds['waba_id']}/message_templates",
@@ -1385,6 +1436,9 @@ def enviar_plantilla(
     destinatario: str | None = None,
     asunto: str | None = None,
     simular: bool = False,
+    pago_id: int | None = None,
+    documento: bytes | None = None,
+    nombre_archivo: str | None = None,
 ) -> dict:
     """Envía un mensaje `type=template` con una plantilla aprobada de Meta.
 
@@ -1432,6 +1486,69 @@ def enviar_plantilla(
             status_code=400,
             detail="El cliente no tiene número telefónico registrado.",
         )
+
+    if documento is not None and not isinstance(documento, (bytes, bytearray)):
+        if hasattr(documento, "getvalue"):
+            documento = documento.getvalue()
+        else:
+            documento = bytes(documento)
+    if isinstance(documento, bytearray):
+        documento = bytes(documento)
+
+    pago = None
+    if pago_id is not None:
+        from app.models.models import Pago
+
+        pago = (
+            db.query(Pago)
+            .filter(Pago.id == pago_id, Pago.cliente_id == cliente.id)
+            .first()
+        )
+        if not pago:
+            raise HTTPException(
+                status_code=404, detail="Pago no encontrado para este cliente."
+            )
+        if pago.estado_pago == "devuelto":
+            raise HTTPException(
+                status_code=400,
+                detail="El pago está devuelto; no se puede enviar su comprobante.",
+            )
+        if cuota_id is None:
+            cuota_id = pago.cuota_id
+        if documento is None:
+            from app.services.comprobante import generar_pdf_comprobante
+
+            cuota_pdf = (
+                db.query(PrestamoCuota)
+                .filter(PrestamoCuota.id == pago.cuota_id)
+                .first()
+            )
+            if not cuota_pdf:
+                raise HTTPException(
+                    status_code=404,
+                    detail="La cuota asociada al pago no existe.",
+                )
+            pdf = generar_pdf_comprobante(db, cuota_pdf, pago)
+            documento = pdf.getvalue()
+        nombre_archivo = nombre_archivo or f"Comprobante_{pago.referencia_recibo}.pdf"
+        base_contexto: dict = {}
+        try:
+            from app.services.comprobante_whatsapp import contexto_comprobante
+
+            cuota_ctx = (
+                db.query(PrestamoCuota)
+                .filter(PrestamoCuota.id == pago.cuota_id)
+                .first()
+            )
+            prestamo_ctx = (
+                db.query(Prestamo).filter(Prestamo.id == pago.prestamo_id).first()
+            )
+            base_contexto = contexto_comprobante(
+                db, pago, cuota_ctx, cliente, prestamo_ctx
+            )
+        except Exception:  # noqa: BLE001
+            base_contexto = {}
+        contexto = {**base_contexto, **(contexto or {})}
 
     cuota, prestamo = _cuota_objetivo(db, cliente.id, cuota_id, uid)
     fila, interna, meta_id = _resolver_objetivo_plantilla(
@@ -1481,9 +1598,46 @@ def enviar_plantilla(
                 ),
             )
 
+    components_meta = _componentes(fila)
     n_params, texto_body, formato_body, nombres_body = _detalle_parametros_body(
-        _componentes(fila)
+        components_meta
     )
+    header_meta = _encabezado(components_meta)
+    formato_header = _formato_encabezado(components_meta)
+    if header_meta and formato_header not in ("", "TEXT", "DOCUMENT"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La plantilla '{fila.name}' usa un encabezado multimedia no "
+                "soportado; solo se admite DOCUMENT para el comprobante PDF."
+            ),
+        )
+    if (
+        header_meta
+        and formato_header in ("", "TEXT")
+        and _VARIABLE.search(str(header_meta.get("text") or ""))
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="La plantilla requiere parámetros de encabezado; no soportado.",
+        )
+    if formato_header == "DOCUMENT":
+        if not documento:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"La plantilla '{fila.name}' requiere el documento PDF adjunto "
+                    "del comprobante."
+                ),
+            )
+    elif documento is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"La plantilla '{fila.name}' no tiene encabezado DOCUMENT; "
+                "no se puede adjuntar el PDF."
+            ),
+        )
     contexto_envio = _contexto_envio(db, cliente, cuota, prestamo, contexto)
 
     if parametros is not None:
@@ -1552,6 +1706,48 @@ def enviar_plantilla(
         }
 
     componentes_envio = []
+    if formato_header == "DOCUMENT":
+        archivo = nombre_archivo or "documento.pdf"
+        if simular:
+            media_id = "documento_simulado"
+        else:
+            try:
+                media_id = _subir_documento(creds, documento, archivo)
+            except HTTPException as exc:
+                detalle = str(exc.detail)
+                _registrar_intento_plantilla(
+                    db,
+                    fila=fila,
+                    plantilla=interna,
+                    telefono=telefono,
+                    asunto=asunto or f"Plantilla Meta: {nombre}",
+                    cuerpo="[Documento adjunto: " + archivo + "]",
+                    estado="fallido",
+                    motivo=detalle[:255],
+                    usuario_id=uid,
+                    cliente_id=cliente.id,
+                    dedupe_clave=dedupe,
+                    error_detalle=detalle[:4000],
+                )
+                return {
+                    "estado": "fallido",
+                    "motivo": detalle[:255],
+                    "modo": creds["modo"],
+                    "destinatario": telefono,
+                    "plantilla": nombre,
+                    "meta_template_id": fila.meta_template_id,
+                }
+        componentes_envio.append(
+            {
+                "type": "header",
+                "parameters": [
+                    {
+                        "type": "document",
+                        "document": {"id": media_id, "filename": archivo},
+                    }
+                ],
+            }
+        )
     if valores:
         if formato_body == "named" and nombres_body:
             parametros_componente = [
@@ -1562,12 +1758,12 @@ def enviar_plantilla(
             parametros_componente = [
                 {"type": "text", "text": valor} for valor in valores
             ]
-        componentes_envio = [
+        componentes_envio.append(
             {
                 "type": "body",
                 "parameters": parametros_componente,
             }
-        ]
+        )
     payload = {
         "messaging_product": "whatsapp",
         "to": telefono,

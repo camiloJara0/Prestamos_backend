@@ -162,6 +162,7 @@ def refinanciar_consolidada(db: Session, datos, usuario_id: int, ip_address: str
                 fecha_refi, i,
                 tipo_prestamo.intervalo_pago if tipo_prestamo else None,
                 tipo_prestamo.intervalo_dias if tipo_prestamo else None,
+                tipo_prestamo.dias_cobro if tipo_prestamo else None,
             ),
             valor_cuota=_d(a_decimal(v_cap) + a_decimal(v_int)),
             monto_interes=v_int,

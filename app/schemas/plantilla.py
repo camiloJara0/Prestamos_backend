@@ -3,6 +3,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+AdjuntoPlantilla = Literal["comprobante_pago"]
+
 
 class PlantillaCreate(BaseModel):
     clave: str = Field(min_length=3, max_length=80, pattern=r"^[a-z0-9_]+$")
@@ -11,6 +13,7 @@ class PlantillaCreate(BaseModel):
     asunto: Optional[str] = Field(default=None, max_length=200)
     cuerpo: str = Field(min_length=5)
     activa: bool = True
+    adjunto: Optional[AdjuntoPlantilla] = None
 
 
 class PlantillaUpdate(BaseModel):
@@ -18,6 +21,7 @@ class PlantillaUpdate(BaseModel):
     asunto: Optional[str] = Field(default=None, max_length=200)
     cuerpo: Optional[str] = Field(default=None, min_length=5)
     activa: Optional[bool] = None
+    adjunto: Optional[AdjuntoPlantilla] = None
 
 
 class PlantillaOut(BaseModel):
@@ -29,6 +33,7 @@ class PlantillaOut(BaseModel):
     cuerpo: str
     activa: bool
     fija: bool = False
+    adjunto: Optional[AdjuntoPlantilla] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

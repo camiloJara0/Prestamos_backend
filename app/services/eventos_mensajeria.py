@@ -126,23 +126,15 @@ def _enviar_comprobante_automatico(
 ) -> None:
     """Adjunta automáticamente el comprobante PDF tras registrar el pago."""
     try:
-        if _dedupe(db, f"comprobante:pago:{pago.id}"):
-            return
+        from app.services.comprobante_whatsapp import enviar_comprobante_pago
 
-        from app.services.canales import enviar_whatsapp_directo
-        from app.services.comprobante import generar_pdf_comprobante
-
-        pdf = generar_pdf_comprobante(db, cuota, pago)
-        enviar_whatsapp_directo(
+        enviar_comprobante_pago(
             db,
-            destinatario=cliente.telefono,
-            cuerpo="Adjunto el comprobante de tu pago.",
-            documento=pdf.getvalue(),
-            nombre_archivo=f"Comprobante_{pago.referencia_recibo}.pdf",
-            asunto=f"Comprobante de pago {pago.referencia_recibo}",
-            dedupe_clave=f"comprobante:pago:{pago.id}",
+            pago,
+            cuota,
+            cliente,
             usuario_id=cliente.usuario_id or usuario_actual_id.get(),
-            cliente_id=cliente.id,
+            dedupe_clave=f"comprobante:pago:{pago.id}",
         )
     except Exception:  # noqa: BLE001 - el comprobante automático no rompe el pago
         logger.exception("[EVENTOS] Error enviando comprobante del pago %s", pago.id)

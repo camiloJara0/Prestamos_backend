@@ -109,6 +109,8 @@ def _enviar_whatsapp_proactivo(
     cuota_id: int | None,
     plantilla_id: int | None,
     forzar: bool,
+    documento: bytes | None = None,
+    nombre_archivo: str | None = None,
 ) -> dict:
     pid_registro = plantilla_id if plantilla_id is not None else _id_plantilla(plantilla)
     pid = plantilla_id
@@ -147,6 +149,8 @@ def _enviar_whatsapp_proactivo(
             destinatario=destinatario,
             asunto=asunto,
             simular=proveedor == "piloto",
+            documento=documento,
+            nombre_archivo=nombre_archivo,
         )
     except HTTPException as exc:
         motivo = str(exc.detail)
@@ -180,6 +184,8 @@ def enviar_por_canal(
     cuota_id: int | None = None,
     plantilla_id: int | None = None,
     forzar: bool = False,
+    documento: bytes | None = None,
+    nombre_archivo: str | None = None,
 ) -> dict:
     """Compone el mensaje desde la plantilla y lo envía por el canal indicado.
 
@@ -232,6 +238,8 @@ def enviar_por_canal(
             cuota_id=cuota_id,
             plantilla_id=plantilla_id,
             forzar=forzar,
+            documento=documento,
+            nombre_archivo=nombre_archivo,
         )
 
     if canal == "email":

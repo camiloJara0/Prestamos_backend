@@ -566,9 +566,47 @@ def _asegurar_plantillas_whatsapp():
             db.rollback()
 
 
+def _asegurar_intervalo_dias_fijos():
+    """Amplía el CHECK de intervalo_pago en SQLite para admitir 'dias_fijos'."""
+    from sqlalchemy.schema import CreateTable
+
+    from app.models.models import TipoPrestamo
+
+    if engine.dialect.name != "sqlite":
+        return
+    inspector = inspect(engine)
+    if "tipos_prestamo" not in inspector.get_table_names():
+        return
+    with engine.begin() as conn:
+        sql_tabla = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tipos_prestamo'"
+        )).scalar() or ""
+    if "dias_fijos" in sql_tabla:
+        return
+    if "CHECK" not in sql_tabla.upper() or "intervalo_pago" not in sql_tabla:
+        return
+
+    columnas = ", ".join(col.name for col in TipoPrestamo.__table__.columns)
+    ddl = str(CreateTable(TipoPrestamo.__table__).compile(engine))
+    ddl = ddl.replace("CREATE TABLE tipos_prestamo", "CREATE TABLE tipos_prestamo__nueva", 1)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS tipos_prestamo__nueva"))
+        conn.execute(text(ddl))
+        conn.execute(text(
+            f"INSERT INTO tipos_prestamo__nueva ({columnas}) "
+            f"SELECT {columnas} FROM tipos_prestamo"
+        ))
+        conn.execute(text("DROP TABLE tipos_prestamo"))
+        conn.execute(text("ALTER TABLE tipos_prestamo__nueva RENAME TO tipos_prestamo"))
+        conn.execute(text("CREATE INDEX ix_tipos_prestamo_id ON tipos_prestamo (id)"))
+        conn.execute(text("CREATE INDEX ix_tipos_prestamo_usuario_id ON tipos_prestamo (usuario_id)"))
+    print("Migración: intervalo_pago admite 'dias_fijos' (SQLite)")
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
     _apply_simple_migrations()
+    _asegurar_intervalo_dias_fijos()
     _asegurar_uniqueness_plantillas()
     _asegurar_unicidad_cedula()
     _asegurar_estados_envio()

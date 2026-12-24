@@ -9,9 +9,18 @@ from datetime import date
 from typing import Optional
 
 from app.db.database import SessionLocal
-from app.schemas.prestamo import PrestamoCreate, PrestamoOut, PrestamoDetalleOut, RenovacionCreate, MarcarPerdidoRequest, ReestructuracionCreate, ReestructuracionOut, RefinanciacionCreate
+from app.schemas.prestamo import (
+    PrestamoCreate, PrestamoOut, PrestamoDetalleOut, RenovacionCreate,
+    MarcarPerdidoRequest, ReestructuracionCreate, ReestructuracionOut,
+    RefinanciacionCreate, RenovacionPreviewOut, ReestructuracionPreviewOut,
+    AjusteCapitalPreviewOut,
+)
 from app.schemas.pagination import PaginatedResponse
-from app.services.prestamo import crear_prestamo, get_prestamos, obtener_prestamo, renovar_prestamo, marcar_prestamo_perdido, ajustar_capital_prestamo, reestructurar_prestamo
+from app.services.prestamo import (
+    crear_prestamo, get_prestamos, obtener_prestamo, renovar_prestamo,
+    simular_renovacion, marcar_prestamo_perdido, ajustar_capital_prestamo,
+    simular_ajuste_capital, reestructurar_prestamo, simular_reestructuracion,
+)
 from app.services.refinanciacion import refinanciar_consolidada
 from app.services.acuerdos import crear_acuerdo, listar_acuerdos, cambiar_estado_acuerdo
 from app.schemas.prestamo import AcuerdoCreate, AcuerdoOut
@@ -148,6 +157,17 @@ def deuda_vigente(
 
     return resumen_deuda_prestamo(db, db_prestamo)
 
+@router.post("/{prestamo_id}/renovar/preview", response_model=RenovacionPreviewOut)
+def previsualizar_renovacion(
+    prestamo_id: int,
+    renovacion: RenovacionCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Proyección completa de la renovación (cuotas, montos y capital) sin aplicarla."""
+    return simular_renovacion(db, prestamo_id, renovacion, usuario_id=get_usuario_id(current_user))
+
+
 @router.post("/{prestamo_id}/renovar", response_model=PrestamoOut)
 def renovar(
     prestamo_id: int,
@@ -168,6 +188,19 @@ def marcar_perdido(
 ):
     return marcar_prestamo_perdido(db, prestamo_id, datos, usuario_id=get_usuario_id(current_user), ip_address=_ip(request))
 
+@router.get("/{prestamo_id}/ajustar-capital/preview", response_model=AjusteCapitalPreviewOut)
+def previsualizar_ajuste_capital(
+    prestamo_id: int,
+    nuevo_capital: float = Query(..., gt=0),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Proyección de cuotas y montos tras ajustar el capital."""
+    return simular_ajuste_capital(
+        db, prestamo_id, nuevo_capital, usuario_id=get_usuario_id(current_user)
+    )
+
+
 @router.put("/{prestamo_id}/ajustar-capital")
 def ajustar_capital(
     prestamo_id: int,
@@ -187,6 +220,19 @@ def ajustar_capital(
         "monto_total": prestamo.monto_total,
         "valor_cuota": prestamo.valor_cuota
     }
+
+
+@router.post("/{prestamo_id}/reestructurar/preview", response_model=ReestructuracionPreviewOut)
+def previsualizar_reestructuracion(
+    prestamo_id: int,
+    datos: ReestructuracionCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Proyección del nuevo plan de cuotas sin reestructurar el préstamo."""
+    return simular_reestructuracion(
+        db, prestamo_id, datos, usuario_id=get_usuario_id(current_user)
+    )
 
 
 @router.post("/{prestamo_id}/reestructurar", response_model=ReestructuracionOut)

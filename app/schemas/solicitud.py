@@ -95,6 +95,7 @@ class PlanPublicoOut(BaseModel):
     max_cuotas: int
     intervalo_pago: str = "mensual"
     intervalo_dias: Optional[int] = None
+    dias_cobro: Optional[list[int]] = None
     frecuencia: str = "mensuales"
 
 

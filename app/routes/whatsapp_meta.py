@@ -157,6 +157,7 @@ def enviar_con_plantilla_meta(
         meta_template_id=meta_template_id,
         cliente_id=datos.cliente_id,
         cuota_id=datos.cuota_id,
+        pago_id=datos.pago_id,
         parametros=datos.parametros,
         forzar=datos.forzar,
     )

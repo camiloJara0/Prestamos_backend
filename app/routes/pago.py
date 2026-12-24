@@ -9,10 +9,13 @@ from app.db.database import SessionLocal
 from app.core.context import aplicar_filtro_usuario
 from app.dependencies.auth import get_current_user, require_rol
 from app.models import IdempotencyKey, PrestamoCuota, Prestamo, Cliente, Pago, Usuario
-from app.schemas.pago import PagoCreate, PagoOut, PagoDevolucionCreate, PagoHistorialOut, AbonoCreate
+from app.schemas.pago import (
+    AbonoCreate, AbonoPreviewOut, PagoCreate, PagoOut, PagoDevolucionCreate,
+    PagoHistorialOut,
+)
 from app.schemas.pagination import PaginatedResponse
 from app.services.pago import get_pagos, registrar_pago, devolver_pago, resumen_deuda_cuota
-from app.services.abonos import registrar_abono
+from app.services.abonos import registrar_abono, simular_abono
 from app.utils.pdf_generator import generar_recibo_pdf_bytes
 
 router = APIRouter(prefix="/pagos", tags=["Pagos"])
@@ -154,6 +157,17 @@ def resumen_deuda(
     return resumen
 
 
+@router.post("/abono/preview", response_model=AbonoPreviewOut, summary="Proyección de abono extraordinario")
+def previsualizar_abono(
+    abono: AbonoCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Muestra cómo quedan saldo y cuotas con el abono, sin registrarlo."""
+    usuario_id = _obtener_usuario_id(current_user, db)
+    return simular_abono(db, abono, usuario_id=usuario_id)
+
+
 @router.post("/abono", response_model=PagoOut, summary="Abono extraordinario (reducción de plazo)")
 def crear_abono(
     abono: AbonoCreate,
@@ -255,60 +269,45 @@ def descargar_recibo_cuota_pdf(
 def _enviar_comprobante_whatsapp(db: Session, pago_registro: Pago, current_user: dict) -> dict:
     from urllib.parse import quote_plus
 
-    from app.core.context import usuario_actual_id, usuario_actual_rol
-    from app.services.canales import enviar_whatsapp_directo
-    from app.services.configuracion import obtener_nombre_empresa
+    from app.core.context import usuario_actual_id
+    from app.services.comprobante_whatsapp import enviar_comprobante_pago
     from app.services.rate_limit import verificar_rate_limit
 
     uid = usuario_actual_id.get()
     verificar_rate_limit(f"comprobante_wa:{uid}", maximo=15, ventana_segundos=60)
 
     cuota = db.query(PrestamoCuota).filter(PrestamoCuota.id == pago_registro.cuota_id).first()
+    if not cuota:
+        raise HTTPException(status_code=404, detail="La cuota asociada al pago no existe.")
     prestamo = (
         db.query(Prestamo).filter(Prestamo.id == pago_registro.prestamo_id).first()
     )
     cliente = (
         db.query(Cliente).filter(Cliente.id == pago_registro.cliente_id).first()
     )
+    if not cliente:
+        raise HTTPException(status_code=404, detail="El cliente del pago no existe.")
 
     # Validación: el cliente debe tener teléfono registrado para habilitar el envío
-    telefono = "".join(c for c in (cliente.telefono or "") if c.isdigit()) if cliente else ""
+    telefono = "".join(c for c in (cliente.telefono or "") if c.isdigit())
     if not telefono:
         raise HTTPException(
             status_code=400,
             detail="El cliente no tiene número telefónico registrado. Actualiza la ficha del cliente para habilitar el envío.",
         )
 
-    empresa = obtener_nombre_empresa(db)
-    monto = f"${pago_registro.valor_pagado:,.0f}".replace(",", ".")
-    fecha = str(pago_registro.fecha_pago or "").split("T")[0].split(" ")[0]
-    cuerpo = (
-        f"Hola {cliente.nombre}, te compartimos el comprobante de tu pago.\n"
-        f"Recibo: {pago_registro.referencia_recibo}\n"
-        f"Cuota #{cuota.numero_cuota} del préstamo #{prestamo.id}\n"
-        f"Valor pagado: {monto}\n"
-        f"Fecha: {fecha}\n\n"
-        f"Gracias por tu puntualidad.\n{empresa}"
-    )
-
-    datos_recibo = _construir_datos_recibo(db, cuota, pago_registro)
-    pdf = generar_recibo_pdf_bytes(datos_recibo)
-
-    asunto = f"Comprobante de pago {pago_registro.referencia_recibo}"
-    resultado = enviar_whatsapp_directo(
+    resultado = enviar_comprobante_pago(
         db,
-        destinatario=telefono,
-        cuerpo=cuerpo,
-        documento=pdf.getvalue(),
-        nombre_archivo=f"Comprobante_{pago_registro.referencia_recibo}.pdf",
-        asunto=asunto,
+        pago_registro,
+        cuota,
+        cliente,
         usuario_id=(
             (prestamo.usuario_id if prestamo else None)
             or (cliente.usuario_id if cliente else None)
             or current_user.get("id")
         ),
-        cliente_id=cliente.id,
     )
+    cuerpo = resultado.pop("cuerpo", "") or ""
 
     from app.services.auditoria import registrar_auditoria
 

@@ -5,6 +5,7 @@ edite sin desplegar código. El motor sustituye variables {{nombre_variable}}
 por los valores del contexto.
 """
 
+import os
 import re
 from datetime import date
 from typing import Optional
@@ -26,6 +27,9 @@ META_PLANTILLAS_PREDETERMINADAS = {
     "recordatorio_gracia": "1602035381688042",
     "solicitud_decidida": "30147996748126203",
 }
+_COMPROBANTE_META_ID = (os.getenv("WHATSAPP_META_PLANTILLA_COMPROBANTE_PAGO") or "").strip()
+if _COMPROBANTE_META_ID:
+    META_PLANTILLAS_PREDETERMINADAS["comprobante_pago"] = _COMPROBANTE_META_ID
 _CLAVES_FIJAS = frozenset(META_PLANTILLAS_PREDETERMINADAS)
 _IDS_META_FIJOS = frozenset(META_PLANTILLAS_PREDETERMINADAS.values())
 
@@ -148,6 +152,22 @@ PLANTILLAS_POR_DEFECTO = [
         ),
     },
     {
+        "clave": "comprobante_pago",
+        "canal": "whatsapp",
+        "nombre": "Envío de comprobante de pago",
+        "asunto": "Comprobante de pago",
+        "cuerpo": (
+            "Hola {{cliente_nombre}} 👋\n\n"
+            "Te compartimos el comprobante de tu pago con {{empresa_nombre}}.\n\n"
+            "🧾 Recibo: {{recibo_referencia}}\n"
+            "💰 Valor pagado: {{monto_pagado}}\n"
+            "📅 Fecha: {{fecha_pago}}\n"
+            "📌 Cuota: {{cuota_numero}} · Préstamo #{{prestamo_id}}\n\n"
+            "El comprobante en PDF va adjunto a este mensaje. Gracias por tu puntualidad."
+        ),
+        "adjunto": "comprobante_pago",
+    },
+    {
         "clave": "recordatorio_vencimiento_email",
         "canal": "email",
         "nombre": "Recordatorio de vencimiento (correo)",
@@ -208,6 +228,15 @@ CATALOGO_VARIABLES: list[dict] = [
             {"variable": "cuota_saldo", "descripcion": "Saldo pendiente de la cuota", "ejemplo": "$25.000"},
             {"variable": "monto_mora", "descripcion": "Mora acumulada de la cuota", "ejemplo": "$4.500"},
             {"variable": "referencia", "descripcion": "Referencia de pago de la cuota", "ejemplo": "REF-P12C3"},
+        ],
+    },
+    {
+        "categoria": "Pago",
+        "variables": [
+            {"variable": "recibo_referencia", "descripcion": "Referencia del recibo de pago", "ejemplo": "REF-8A2F9X"},
+            {"variable": "monto_pagado", "descripcion": "Valor pagado en el recibo", "ejemplo": "$62.000"},
+            {"variable": "fecha_pago", "descripcion": "Fecha del pago", "ejemplo": "15/05/2026"},
+            {"variable": "metodo_pago", "descripcion": "Método o tipo de pago usado", "ejemplo": "Transferencia"},
         ],
     },
     {
@@ -586,6 +615,7 @@ def sembrar_plantillas_base(db: Session, usuario_id: int) -> int:
                 asunto=defecto["asunto"],
                 cuerpo=defecto["cuerpo"],
                 activa=True,
+                adjunto=defecto.get("adjunto"),
                 usuario_id=usuario_id,
             )
         )
