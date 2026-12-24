@@ -38,6 +38,7 @@ from app.services.plantillas import (
     PLANTILLAS_POR_DEFECTO,
     VARIABLES_CONOCIDAS,
     es_meta_plantilla_fija,
+    es_plantilla_fija,
     registrar_envio,
 )
 
@@ -1400,6 +1401,34 @@ def _resolver_objetivo_plantilla(
                     f"{detalle}"
                 ),
             )
+    if fila is None:
+        candidatos = (
+            db.query(PlantillaMeta)
+            .filter(PlantillaMeta.name == interna.clave)
+            .order_by(PlantillaMeta.id.desc())
+            .all()
+        )
+        if usuario_id is not None:
+            try:
+                waba_usuario = _credenciales(db, usuario_id).get("waba_id") or ""
+            except Exception:  # noqa: BLE001
+                waba_usuario = ""
+            candidatos = [
+                item
+                for item in candidatos
+                if item.usuario_id == usuario_id
+                or (waba_usuario and item.waba_id == waba_usuario)
+                or es_meta_plantilla_fija(item.meta_template_id)
+            ]
+        if candidatos:
+            candidatos.sort(
+                key=lambda item: (
+                    0 if str(item.status or "").upper() == "APPROVED" else 1,
+                    0 if str(item.language or "").lower().startswith("es") else 1,
+                )
+            )
+            fila = candidatos[0]
+            _vincular(db, fila, interna.id, usuario_id)
     if fila is None:
         raise HTTPException(
             status_code=400,

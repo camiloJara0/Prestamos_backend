@@ -96,8 +96,8 @@ def _cliente_base(cliente: Cliente) -> dict:
 def notificar_pago_confirmado(
     db: Session, pago, cuota: PrestamoCuota, cliente: Cliente | None
 ) -> None:
-    """RF-079/CA-R4-1: confirmación de pago al cliente por WhatsApp,
-    seguida del comprobante PDF adjunto. Un fallo no revierte el pago."""
+    """RF-079/CA-R4-1: confirmación de pago al cliente por WhatsApp.
+    El comprobante PDF se envía manualmente desde el modal del pago."""
     if not cliente or not cliente.telefono:
         return
     dueno = cliente.usuario_id or usuario_actual_id.get()
@@ -118,26 +118,6 @@ def notificar_pago_confirmado(
         usuario_id=dueno,
         cuota_id=cuota.id if cuota else None,
     )
-    _enviar_comprobante_automatico(db, pago, cuota, cliente)
-
-
-def _enviar_comprobante_automatico(
-    db: Session, pago, cuota: PrestamoCuota, cliente: Cliente
-) -> None:
-    """Adjunta automáticamente el comprobante PDF tras registrar el pago."""
-    try:
-        from app.services.comprobante_whatsapp import enviar_comprobante_pago
-
-        enviar_comprobante_pago(
-            db,
-            pago,
-            cuota,
-            cliente,
-            usuario_id=cliente.usuario_id or usuario_actual_id.get(),
-            dedupe_clave=f"comprobante:pago:{pago.id}",
-        )
-    except Exception:  # noqa: BLE001 - el comprobante automático no rompe el pago
-        logger.exception("[EVENTOS] Error enviando comprobante del pago %s", pago.id)
 
 
 def notificar_mora_aviso(

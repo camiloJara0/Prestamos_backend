@@ -1,9 +1,9 @@
 """Envío del comprobante de pago por WhatsApp con PDF adjunto.
 
-Usa la plantilla interna `comprobante_pago`. Si está vinculada a una plantilla
-de Meta con encabezado DOCUMENT, envía `type=template` con el PDF subido como
-media (funciona fuera de la ventana de 24 h). Si no hay vínculo o Meta no está
-disponible, cae al envío directo texto + documento dentro de la ventana 24 h.
+Usa la plantilla interna `comprobante_pago` vinculada a una plantilla de Meta
+con encabezado DOCUMENT: sube el PDF como media y envía `type=template` con el
+encabezado document. Si la plantilla no está disponible y la ventana de
+conversación está abierta, cae al envío directo del documento.
 """
 
 import logging
@@ -196,50 +196,100 @@ def enviar_comprobante_pago(
         logger.exception("[COMPROBANTE] No se pudo generar el PDF del pago %s", pago.id)
         pdf_bytes = None
 
-    if pdf_bytes is not None:
-        from app.services.plantillas_meta import enviar_plantilla
+    if pdf_bytes is None:
+        motivo = "No se pudo generar el comprobante PDF del pago."
+        plantillas_service.registrar_envio(
+            db,
+            "whatsapp",
+            cliente.telefono or "(sin destinatario)",
+            asunto,
+            cuerpo,
+            "fallido",
+            motivo,
+            plantilla.id if plantilla is not None else None,
+            dedupe_clave=dedupe_clave,
+            usuario_id=uid,
+            cliente_id=cliente.id,
+            error_detalle=motivo,
+        )
+        return {"estado": "fallido", "motivo": motivo, "cuerpo": cuerpo}
 
-        proveedor = (os.getenv("WHATSAPP_PROVIDER") or "ninguno").lower()
-        try:
-            resultado = enviar_plantilla(
-                db,
-                None,
-                cliente_id=cliente.id,
-                cuota_id=cuota.id if cuota is not None else None,
-                pago_id=pago.id,
-                forzar=forzar or dedupe_clave is None,
-                usuario_id=uid,
-                clave="comprobante_pago",
-                plantilla_id=plantilla.id if plantilla is not None else None,
-                contexto=contexto,
-                dedupe_clave=dedupe_clave,
-                destinatario=cliente.telefono,
-                asunto=asunto,
-                simular=proveedor == "piloto",
-                documento=pdf_bytes,
-                nombre_archivo=nombre_archivo,
-            )
-            if resultado.get("estado") in ("enviado", "omitido", "fallido"):
-                return {**resultado, "cuerpo": cuerpo}
-        except Exception as exc:  # noqa: BLE001 - fallback al envío directo
-            logger.info(
-                "[COMPROBANTE] Pago %s sin envío por plantilla Meta (%s); usando envío directo.",
-                pago.id,
-                exc,
-            )
+    from app.services.plantillas_meta import enviar_plantilla
 
-    from app.services.canales import enviar_whatsapp_directo
+    proveedor = (os.getenv("WHATSAPP_PROVIDER") or "ninguno").lower()
+    detalle_error: str | None = None
+    try:
+        resultado = enviar_plantilla(
+            db,
+            None,
+            cliente_id=cliente.id,
+            cuota_id=cuota.id if cuota is not None else None,
+            pago_id=pago.id,
+            forzar=forzar or dedupe_clave is None,
+            usuario_id=uid,
+            clave="comprobante_pago",
+            plantilla_id=plantilla.id if plantilla is not None else None,
+            contexto=contexto,
+            dedupe_clave=dedupe_clave,
+            destinatario=cliente.telefono,
+            asunto=asunto,
+            simular=proveedor == "piloto",
+            documento=pdf_bytes,
+            nombre_archivo=nombre_archivo,
+        )
+        if resultado.get("estado") in ("enviado", "omitido", "fallido"):
+            return {**resultado, "cuerpo": cuerpo}
+        detalle_error = resultado.get("motivo") or "No se pudo enviar el comprobante por WhatsApp."
+    except Exception as exc:  # noqa: BLE001 - fallback solo dentro de ventana abierta
+        detalle_error = getattr(exc, "detail", None) or str(exc)
+        logger.info(
+            "[COMPROBANTE] Pago %s sin envío por plantilla Meta: %s",
+            pago.id,
+            detalle_error,
+        )
 
-    resultado = enviar_whatsapp_directo(
+    from app.services.plantillas_meta import estado_ventana_24h
+
+    try:
+        ventana_abierta = bool(
+            estado_ventana_24h(db, uid, cliente.telefono or "").get("abierta")
+        )
+    except Exception:  # noqa: BLE001
+        ventana_abierta = False
+
+    if ventana_abierta:
+        from app.services.canales import enviar_whatsapp_directo
+
+        resultado = enviar_whatsapp_directo(
+            db,
+            destinatario=cliente.telefono,
+            cuerpo=cuerpo,
+            documento=pdf_bytes,
+            nombre_archivo=nombre_archivo,
+            asunto=asunto,
+            plantilla_id=plantilla.id if plantilla is not None else None,
+            dedupe_clave=dedupe_clave,
+            usuario_id=uid,
+            cliente_id=cliente.id,
+        )
+        return {**resultado, "cuerpo": cuerpo}
+
+    motivo = detalle_error or "No se pudo enviar el comprobante por la plantilla de WhatsApp."
+    if "24 h" in motivo.lower() or "ventana" in motivo.lower():
+        motivo = "No se pudo enviar el comprobante por la plantilla de WhatsApp."
+    motivo = motivo[:255]
+    plantillas_service.registrar_envio(
         db,
-        destinatario=cliente.telefono,
-        cuerpo=cuerpo,
-        documento=pdf_bytes,
-        nombre_archivo=nombre_archivo,
-        asunto=asunto,
-        plantilla_id=plantilla.id if plantilla is not None else None,
+        "whatsapp",
+        cliente.telefono or "(sin destinatario)",
+        asunto,
+        cuerpo,
+        "fallido",
+        motivo,
+        plantilla.id if plantilla is not None else None,
         dedupe_clave=dedupe_clave,
         usuario_id=uid,
         cliente_id=cliente.id,
+        error_detalle=motivo,
     )
-    return {**resultado, "cuerpo": cuerpo}
+    return {"estado": "fallido", "motivo": motivo, "cuerpo": cuerpo}
