@@ -26,6 +26,7 @@ META_PLANTILLAS_PREDETERMINADAS = {
     "prestamo_creado": "1108897212211630",
     "recordatorio_gracia": "1602035381688042",
     "solicitud_decidida": "30147996748126203",
+    "comprobante_pago": "2388731408618604",
 }
 _COMPROBANTE_META_ID = (os.getenv("WHATSAPP_META_PLANTILLA_COMPROBANTE_PAGO") or "").strip()
 if _COMPROBANTE_META_ID:
